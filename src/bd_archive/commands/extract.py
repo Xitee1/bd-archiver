@@ -403,10 +403,11 @@ class _GenPlan:
 
     @property
     def fallback_sequential(self) -> bool:
-        """Random access on the archive's own catalog fails as a whole
-        when a slice holding that catalog is absent. With slice 1 staged,
-        sequential read still restores everything before the first gap."""
-        return not self.sequential and self.catalog_base is None and 1 in self.slice_numbers
+        """Random access fails as a whole when dar cannot open the
+        archive: the last slice is absent, or a slice holding the
+        archive's own catalog. With slice 1 staged, sequential read
+        still restores everything before the first gap."""
+        return not self.sequential and 1 in self.slice_numbers
 
 
 def _staged_slice_numbers(staging: Path, basename: str) -> list[int]:
@@ -501,22 +502,70 @@ def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path) -> bool:
                 "every disc holding part of that catalog. The rest is listed in "
                 f"{MISSING_FILES_NAME}."
             )
-            if plan.fallback_sequential:
-                log.info(
-                    f"  Without those discs, extract falls back to sequential read of "
-                    f"slices 1-{plan.gaps[0] - 1}."
-                )
-            else:
-                log.info(
-                    "  Without those discs, nothing can be restored; pass the isolated "
-                    "catalog via --catalog."
-                )
+        if plan.fallback_sequential:
+            log.info(
+                f"  If dar cannot open the archive this way, extract falls back to "
+                f"sequential read of slices 1-{plan.gaps[0] - 1}."
+            )
+        elif plan.catalog_base is not None:
+            log.info("  If dar cannot open the archive this way, nothing can be restored.")
+        else:
+            log.info(
+                "  If dar cannot open the archive this way, nothing can be restored; "
+                "pass the isolated catalog via --catalog."
+            )
 
     if not prompt_yn("Restore from the incomplete slice set?", default_yes=False):
         log.info(f"Slices remain in: {staging}")
         log.info("Re-run extract and supply the missing disc(s) as well.")
         return False
     return True
+
+
+def _extract_generation(
+    plan: _GenPlan, staging: Path, output_dir: Path
+) -> tuple[dar.ExtractResult, bool]:
+    """Run dar for one generation; returns the result and whether it
+    came from sequential read.
+
+    Random access aborts before writing anything when dar cannot open
+    the archive. With slice 1 staged the generation is then rerun
+    sequentially, so a partial set never restores less than its prefix.
+
+    Always overwrite (-wa): later generations carry newer file contents
+    than earlier ones, and a re-run into a non-empty output dir (the
+    documented repair path after corruption, or a resume after a crash)
+    must replace existing — possibly stale or truncated — files. Without
+    -wa, dar's overwrite prompt gets auto-answered negatively (no
+    terminal) and silently keeps the old bytes.
+    """
+    res = dar.extract(
+        staging / plan.basename,
+        output_dir,
+        catalog_base=plan.catalog_base,
+        overwrite=True,
+        sequential=plan.sequential,
+    )
+    if res.missing_slice is None or not plan.fallback_sequential:
+        return res, plan.sequential
+    if res.missing_slice == dar.LAST_SLICE:
+        log.warn(
+            f"Gen {plan.generation}: the last disc of the set was not supplied; "
+            f"falling back to sequential read."
+        )
+    else:
+        log.warn(
+            f"Gen {plan.generation}: {res.missing_slice} holds part of the catalog at the "
+            f"end of the archive and was not supplied; falling back to sequential read."
+        )
+    res = dar.extract(
+        staging / plan.basename,
+        output_dir,
+        catalog_base=plan.catalog_base,
+        overwrite=True,
+        sequential=True,
+    )
+    return res, True
 
 
 def _cleanup_skipped(skipped: list[str], output_dir: Path) -> list[str]:
@@ -844,35 +893,7 @@ def cmd_extract(args):
         else:
             mode = "random access with the catalog at the end of the archive"
         log.info(f"Gen {gen}: dar -x {plan.basename} ({mode})")
-        # Always overwrite (-wa): later generations carry newer file
-        # contents than earlier ones, and a re-run into a non-empty
-        # output dir (the documented repair path after corruption, or a
-        # resume after a crash) must replace existing — possibly stale
-        # or truncated — files. Without -wa, dar's overwrite prompt gets
-        # auto-answered negatively (no terminal) and silently keeps the
-        # old bytes.
-        sequential = plan.sequential
-        res = dar.extract(
-            staging / plan.basename,
-            output_dir,
-            catalog_base=plan.catalog_base,
-            overwrite=True,
-            sequential=sequential,
-        )
-        if res.missing_slice is not None and plan.fallback_sequential:
-            # dar could not read the archive's own catalog and aborted
-            # before restoring anything; sequential read needs no catalog.
-            log.warn(
-                f"Gen {gen}: the catalog at the end of the archive is incomplete "
-                f"({res.missing_slice} was not supplied); falling back to sequential read."
-            )
-            sequential = True
-            res = dar.extract(
-                staging / plan.basename,
-                output_dir,
-                overwrite=True,
-                sequential=sequential,
-            )
+        res, sequential = _extract_generation(plan, staging, output_dir)
         all_corrupted.extend(res.corrupted)
         all_skipped.extend(_cleanup_skipped(res.skipped, output_dir))
         if res.missing_slice == dar.LAST_SLICE:

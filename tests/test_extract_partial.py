@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from bd_archive.commands import extract
 from bd_archive.constants import MISSING_FILES_NAME
@@ -96,11 +97,67 @@ class PlanGenerationTests(unittest.TestCase):
         self.assertIsNone(plan.catalog_base)
         self.assertFalse(plan.fallback_sequential)
 
-    def test_gaps_with_isolated_catalog_use_it(self):
+    def test_gaps_with_isolated_catalog_use_it_with_fallback(self):
         plan = self.plan([1, 3, 5], catalog=True)
         self.assertFalse(plan.sequential)
         self.assertIsNotNone(plan.catalog_base)
+        self.assertTrue(plan.fallback_sequential)
+
+    def test_missing_first_slice_with_catalog_has_no_fallback(self):
+        plan = self.plan([3, 5], catalog=True)
+        self.assertFalse(plan.sequential)
         self.assertFalse(plan.fallback_sequential)
+
+
+class ExtractGenerationTests(unittest.TestCase):
+    def plan(self, slices, catalog=None):
+        return extract._GenPlan(1, "A-gen1", catalog, slices, slices == [1, 2, 3])
+
+    def run_with(self, plan, *results):
+        with (
+            mock.patch.object(extract.dar, "extract", side_effect=list(results)) as m,
+            _quiet(),
+        ):
+            res, sequential = extract._extract_generation(plan, Path("/s"), Path("/o"))
+        return res, sequential, [c.kwargs["sequential"] for c in m.call_args_list]
+
+    def test_random_access_success_runs_once(self):
+        ok = dar.ExtractResult(0)
+        res, sequential, calls = self.run_with(self.plan([1, 3]), ok)
+        self.assertIs(res, ok)
+        self.assertFalse(sequential)
+        self.assertEqual(calls, [False])
+
+    def test_missing_last_slice_falls_back_with_the_catalog(self):
+        last = dar.ExtractResult(4, missing_slice=dar.LAST_SLICE)
+        seq = dar.ExtractResult(4, missing_slice="A-gen1.0002.dar")
+        catalog = Path("/s/A-gen1-catalog")
+        with (
+            mock.patch.object(extract.dar, "extract", side_effect=[last, seq]) as m,
+            _quiet(),
+        ):
+            res, sequential = extract._extract_generation(
+                self.plan([1, 3], catalog), Path("/s"), Path("/o")
+            )
+        self.assertIs(res, seq)
+        self.assertTrue(sequential)
+        self.assertEqual([c.kwargs["sequential"] for c in m.call_args_list], [False, True])
+        self.assertEqual(m.call_args_list[1].kwargs["catalog_base"], catalog)
+
+    def test_missing_catalog_slice_falls_back(self):
+        part = dar.ExtractResult(4, missing_slice="A-gen1.0004.dar")
+        seq = dar.ExtractResult(0)
+        res, sequential, calls = self.run_with(self.plan([1, 3, 5]), part, seq)
+        self.assertIs(res, seq)
+        self.assertTrue(sequential)
+        self.assertEqual(calls, [False, True])
+
+    def test_no_fallback_without_first_slice(self):
+        last = dar.ExtractResult(4, missing_slice=dar.LAST_SLICE)
+        res, sequential, calls = self.run_with(self.plan([3]), last)
+        self.assertIs(res, last)
+        self.assertFalse(sequential)
+        self.assertEqual(calls, [False])
 
 
 @unittest.skipUnless(shutil.which("dar"), "dar is not installed")
@@ -125,7 +182,8 @@ class ArchiveCatalogTests(unittest.TestCase):
         base = archive / "A-gen1"
         with _quiet():
             dar.create_sliced(base, src, slice_bytes, "none", None)
-        return src, sorted(archive.glob("A-gen1.*.dar"))
+            dar.isolate_catalog(base)
+        return src, sorted(archive.glob("A-gen1.[0-9]*.dar"))
 
     def stage(self, slices, keep):
         staging = self.root / "staging"
@@ -134,11 +192,17 @@ class ArchiveCatalogTests(unittest.TestCase):
             shutil.copy2(slices[n - 1], staging / slices[n - 1].name)
         return staging
 
-    def run_extract(self, staging, sequential):
+    def run_extract(self, staging, sequential, catalog=None):
         out = self.root / ("out-seq" if sequential else "out-random")
         out.mkdir()
         with _quiet():
-            res = dar.extract(staging / "A-gen1", out, overwrite=True, sequential=sequential)
+            res = dar.extract(
+                staging / "A-gen1",
+                out,
+                catalog_base=catalog,
+                overwrite=True,
+                sequential=sequential,
+            )
         return res, out
 
     def test_random_access_without_isolated_catalog_restores_supplied_slices(self):
@@ -170,6 +234,20 @@ class ArchiveCatalogTests(unittest.TestCase):
 
         res, out = self.run_extract(staging, sequential=True)
         self.assertTrue(any(p.is_file() for p in out.rglob("*")))
+
+    def test_isolated_catalog_without_last_slice_aborts_before_writing(self):
+        _, slices = self.build(
+            [(f"f{i:02d}.bin", os.urandom(300 * 1024)) for i in range(8)], 256 * 1024
+        )
+        staging = self.stage(slices, [1, 2, 4])
+        catalog = self.root / "archive" / "A-gen1-catalog"
+
+        res, out = self.run_extract(staging, sequential=False, catalog=catalog)
+        self.assertEqual(res.missing_slice, dar.LAST_SLICE)
+        self.assertEqual(list(out.iterdir()), [])
+
+        res, out = self.run_extract(staging, sequential=True, catalog=catalog)
+        self.assertTrue(any(p.stat().st_size > 0 for p in out.iterdir()))
 
 
 if __name__ == "__main__":
