@@ -2,6 +2,9 @@ import re
 
 MiB = 1024 * 1024
 
+# growisofs pads both ISO input and streamed filesystems to full write blocks.
+DISC_WRITE_BLOCK = 32 * 1024
+
 # Refuse to burn if disc capacity exceeds staging size by more than this
 # factor — guards against wasting a larger disc on a smaller archive
 # (e.g. a 50 GB BD-DL when the archive was sized for 25 GB BD-R).
@@ -15,8 +18,8 @@ PAR2_AND_MISC_OVERHEAD = 4 * MiB
 
 # Tiny extra margin between the sizing target and the format-aware
 # writable capacity, to absorb ISO9660+UDF metadata growth that exceeds
-# the slice estimate. The hard limit remains the ISO file size check
-# against raw_capacity post-build.
+# the slice estimate. The hard limit checks the final image size rounded
+# to DISC_WRITE_BLOCK against raw_capacity.
 DISC_END_MARGIN = 1 * MiB
 
 # Seconds to wait for a freshly burned disc to become mountable before
@@ -35,6 +38,7 @@ ISO9660_LABEL_NAME_MAX = ISO9660_VOLUME_LABEL_MAX - ISO9660_LABEL_SUFFIX_LEN  # 
 
 # PAR2 recovery volumes are named "<base>.volNNN+NN.par2"; the index file
 # is plain "<base>.par2". This pattern matches recovery volumes only.
+MAX_PAR2_BLOCKS = 32768  # par2cmdline's source block limit per recovery set
 PAR2_RECOVERY_RE = re.compile(r"\.vol\d+\+\d+\.par2$")
 
 # Marker file extract drops into its output dir (content: the chain
@@ -51,3 +55,15 @@ EXTRACT_MARKER_NAME = ".bd-archive-extract"
 # so a re-run into that dir must not treat them as foreign data.
 CORRUPTED_FILES_NAME = "corrupted-files.txt"
 MISSING_FILES_NAME = "missing-files.txt"
+
+# Raw discs v1 and v3 keep checksums and recovery files in this hidden folder.
+# v1 (legacy): payload at the root. v3: the payload folder, attachments and
+# README.txt at the root; the v3 marker excludes that README from the payload.
+RAW_METADATA_DIR = ".bd-archive"
+RAW_MARKER = "raw-v1"
+RAW_V3_MARKER = "raw-v3"
+RAW_README = "README.txt"
+# Legacy raw-disc v2 kept metadata at the root. Its former marker name stays
+# reserved so v2 detection cannot match a newer disc.
+RAW_ROOT_MARKER = ".bd-archive-raw-v2"
+RAW_PAR2_INDEX = "recovery.par2"

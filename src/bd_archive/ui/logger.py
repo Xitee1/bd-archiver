@@ -27,8 +27,13 @@ class Logger:
         print(f"{cls._c('green')}[  OK]{cls._c('reset')}  {msg}")
 
     @classmethod
+    def warn_line(cls, msg: str) -> str:
+        """The warn line as printed, for callers that manage the terminal line themselves."""
+        return f"{cls._c('yellow')}[WARN]{cls._c('reset')}  {msg}"
+
+    @classmethod
     def warn(cls, msg: str):
-        print(f"{cls._c('yellow')}[WARN]{cls._c('reset')}  {msg}")
+        print(cls.warn_line(msg))
 
     @classmethod
     def error(cls, msg: str):
@@ -36,6 +41,10 @@ class Logger:
         # so `2>log` must not capture ANSI codes.
         red, reset = cls._c("red", sys.stderr), cls._c("reset", sys.stderr)
         print(f"{red}[ ERR]{reset}  {msg}", file=sys.stderr)
+
+    @classmethod
+    def blank(cls):
+        print()
 
     @classmethod
     def step(cls, msg: str):

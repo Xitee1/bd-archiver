@@ -2,25 +2,145 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Required: keep the wiki current with code changes
+
+- Every code change must include a review of the affected documentation in the
+  GitHub Wiki checkout at `../bd-archiver.wiki`. Update it in the same task whenever
+  behavior, CLI options/defaults, dependencies, installation, Docker, workflows,
+  archive formats or documented limitations change. Documentation is part of
+  completing the implementation, not a follow-up task.
+- Check explanations and command examples against the final code, and keep wiki
+  links and navigation valid. If a change has no documentation impact, no cosmetic
+  wiki edit is required; state that the documentation was reviewed.
+- Keep `README.md` concise and update its essentials and wiki links when affected.
+  Detailed usage documentation belongs in the wiki.
+- The wiki is a separate Git repository. Commit and push affected wiki updates
+  directly in the same task, without waiting for the code PR to merge. A patch
+  included in the code PR does not replace publishing the live wiki. This is
+  standing authorization to publish the documentation covered by the task.
+  Report whether publication succeeded. If the checkout or remote is unavailable,
+  report the blocker rather than silently leaving the documentation stale.
+
+## Current output workflow: disc folders by default
+
+Raw `create` (`commands/create_raw.py`) plans and builds **one disc per run**;
+there is no separate `prepare` command. It groups whole units
+(`--group-by depth:N|depth:inf`), fills discs in `--order-by name|mtime|content-date`
+order (default `name`; `archive/plan.py:disorder` scores departures in positions
+or nanoseconds), always offers three plans for the whole source (`efficient`
+size-first packing, `balanced` in-order packing with backfilling, `ordered`
+strict sequence; each row falls back to a more ordered packing that needs no
+extra disc; with `--max-free`, plans meeting the limit rank first and
+`plan.py:fill` gives `efficient` a bounded exact search for the most ordered one,
+up to 200 units) and builds only the plan's first disc (the group with the
+earliest unit). Each plan block describes this disc (units, data, range, free
+space, `Recovery (fixed)`, with `--fill-recovery` also `Recovery (fill)` and
+`Recovery (total)`, estimated size), the remaining data
+and further discs; `plan_sizing.plan_recovery` and creation share
+`choose_recovery`, so the preview shows the recovery creation writes. `--max-free` permits deferring a suffix in fill order and limits the
+unused data budget on every disc of a plan. Plans reserve exactly the `-r`
+recovery (default 5%); `-r 0`/`none` reserve nothing. `--attach PATH` (repeatable) puts files or
+folders outside the source at the disc root on every disc; they are never
+removed and use reflink or verified copy, never hardlinks. `archive/plan_sizing.py`
+measures a candidate disc with sparse stand-ins in the final v3 layout
+(payload, attachments, checksums, README allowance, minimum recovery).
+`archive/staging.py` builds the disc tree after a default-no `Create this disc?`
+confirmation: reflink, else hardlink (units only), else `copy_verified` (whose
+SHA-512 is reused for the manifest). The source is unchanged until the final
+default-no `Remove the N archived units from the source?` prompt; `-y` selects the
+most ordered plan and never removes source files. Any failure before
+publication removes everything created under the output. `remove_units` checks
+all selected units (ignoring ctime, which hardlinking changes) before unlinking
+and removes emptied grouping ancestors, never the source root. No plan, history
+or numbering is stored; output is always `<output>/disc/` with `<output>/manifest.json`
+(`disc_folder.SINGLE_DISC`; `burn` treats it like `disc_0001`), or `images/disc_0001.iso`.
+Raw-only options are rejected with `-m dar`. See the wiki's `Raw-data-discs` and
+`Planning-raw-discs` pages.
+`--order-by content-date` requires ExifTool: `archive/content_dates.py` resolves whitelisted
+recording/original dates, then release dates, then file mtime. Container/muxing
+dates are excluded by tag IDs, including Matroska's misleading DateTimeOriginal
+ID 1121. `tools/exiftool.py` reads metadata in bounded batches without user config
+or stream extraction. Unit dates are size-weighted medians (earlier on exact ties);
+previews count mtime fallbacks and show the media date range of the disc.
+Unknown-zone content dates and displayed ranges use UTC. Files remain unchanged.
+
+`create` now prepares self-contained disc folders: raw `disc/` plus `manifest.json`
+directly in the output, DAR `discs/disc_NNNN/` plus `discs/manifest.json`. `create --iso`
+selects the original `images/disc_NNNN.iso` workflow described in detail below.
+This output choice is independent of `-m raw|dar`.
+
+Both modes reject multiple regular-file names with the same `(st_dev, st_ino)`
+within the selected source, for folder and ISO output. External hardlinks and
+independent copies/reflinks are allowed. DAR validation excludes auto-deferred
+paths; incremental preview heuristics do not exclude unchanged source names.
+The error names the conflicting relative paths before archive/recovery creation.
+
+- `archive/disc_folder.py` materializes disc contents, checks exact filesystem
+  size with `mkisofs -print-size`, and publishes `discs/manifest.json` only after
+  the complete folder set succeeds. The manifest remains outside disc contents.
+- `archive/sizing.py:disc_write_bytes` rounds image lengths up to growisofs's
+  32-KiB write blocks. Creation and burn capacity gates use this padded length
+  for folders and ISOs, as does raw recovery planning. Manifest `image_bytes`
+  remains the unpadded filesystem size; older manifests need no migration.
+- DAR slices/recovery move from scratch without rewriting on the same filesystem;
+  cross-filesystem workdirs require copies. Non-moved DAR files, including packed
+  archive files, try a reflink before a normal progress copy. Raw payload uses
+  `archive/staging.py` instead (reflink, hardlink, verified copy; totals report
+  reflinked, hardlinked and copied). `tools/reflink.py` preserves metadata and
+  propagates I/O/storage/permission errors; only unsupported cloning falls back.
+  DAR totals report logical bytes reflinked, copied and moved. Packed archives are
+  never moved or hard-linked. Restore staging and optional ISO output retain
+  their existing paths.
+- `burn` reads folders plus the manifest, or legacy ISOs. Folder burns require
+  `mkisofs`, remeasure after the insertion prompt, reject changed file metadata
+  (`--accept-folder-changes` instead takes each folder's contents at its insertion
+  prompt as the reference; changes during the burn still stop it; the manifest
+  is not updated), and stream the filesystem through growisofs with the same options/backend.
+  Unknown capacity stops folder burns unless `--skip-fit-check` was explicit.
+  ISO behavior, post-burn verification and two-press SIGINT handling remain.
+- After burning, `archive/disc.py:wait_for_burned_disc` finds the burned disc by its
+  volume label (folder manifest or ISO PVD) in any drive. The burner is checked
+  directly: on each newly loaded disc its PVD label is read once, so a blank for
+  the next burn is never verified. Other drives are watched only through the
+  udev database (`tools/udev.py`, never a drive command until udev reports the
+  label); drives that held that label before the burn are ignored until
+  replaced. Verify and eject use the drive where the disc was found.
+  `--no-close-tray` suppresses `eject -t` on the burner and is rejected with
+  `--no-verify`. Behavior does not depend on the number of drives.
+- `extract -i/--input` accepts individual DAR folders, create output directories
+  or ISO files (`--iso` remains an alias). Only ISO inputs need `udisksctl`.
+  `--pack-with` likewise accepts an individual DAR folder or ISO.
+- Incomplete folder sets cannot be burned; creation refuses output containing
+  existing ISOs, any nonempty `discs/` tree, or a raw `disc/` / `manifest.json`. Keep folders and their
+  manifest together and preserve permissions/mtimes when copying the set.
+- Review current workflow details in the wiki; statements below about mandatory
+  ISO assembly, `images/`-only discovery and no connecting manifest describe
+  the optional ISO path. The on-disc raw/DAR layouts are unchanged.
+
 ## Project
 
-Python package (`bd_archive`, Python 3.11+ — uses `match`, `int | None`, etc.) that archives a directory tree onto one or more Blu-ray discs using `dar` (slicing/compression) and `par2` (forward error correction). Built with `hatchling`; installed via `pip install .`, exposes the `bd-archive` console script. No tests.
+Python package (`bd_archive`, Python 3.11+ — uses `match`, `int | None`, etc.) that archives a directory tree onto one or more Blu-ray discs using `dar` (slicing/compression) and `par2` (forward error correction), or onto one directly readable data disc (the default, `create -m raw`). Use `create -m dar` for DAR archives across multiple discs. Built with `hatchling`; recommended user install via `uv tool install --editable .`, exposes the globally available `bd-archive` console script in an isolated tool environment. Tests: `.venv/bin/python -m unittest discover -s tests` (external-tool integration tests skip when tools are absent).
 
 ## Running
 
 ```bash
+# globally available editable tool for users (no venv activation required)
+uv tool install --editable .
+# refresh dependencies after pyproject.toml changes
+uv tool upgrade bd-archive
+
 # editable install in a project-local venv (.venv/ is gitignored)
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
 
-# or invoke as a module without install (no venv needed for --help)
-PYTHONPATH=src python3 -m bd_archive ...
+# or invoke as a module from the project-local venv
+.venv/bin/python -m bd_archive ...
 ```
 
 ```bash
-bd-archive create   -s <source> -n <name> -o <output> [-w <workdir>] [-D /dev/srN] [-b BYTES] [-r %] [-c zstd|lzma|...] [-l <level>] [--ratio <float> | --sample <path>] [--base <catalog.dar>] [--pack-with <disc.iso>] [--min-last-disc-fill PERCENT] [-y]
-bd-archive burn     -i <input> [-D /dev/srN] [--start N] [--no-verify] [--skip-fit-check] [-S <speed>]
+bd-archive create   [-m raw|dar] -s <source> -n <name> -o <output> [-w <workdir>] [-D /dev/srN] [-b BYTES] [-r PERCENT|SIZE|none] [--fill-recovery] [-c zstd|lzma|...] [-l <level>] [--ratio <float> | --sample <path>] [--base <catalog.dar>] [--pack-with <disc.iso>] [--min-last-disc-fill PERCENT] [--group-by depth:N|depth:inf] [--order-by name|mtime|content-date] [--max-free PERCENT|SIZE] [--attach PATH]... [-y]
+bd-archive burn     -i <input> [-D /dev/srN] [--start N] [--no-verify] [--no-close-tray] [--skip-fit-check] [--accept-folder-changes] [-S <speed>]
 bd-archive verify   [<mountpoint|dir|/dev/srN|*.iso>]
 bd-archive extract  -o <output> [-D /dev/srN | -i <iso|dir>...] [-w <workdir>] [--catalog <catalog.dar>...]
 ```
@@ -32,14 +152,17 @@ bd-archive extract  -o <output> [-D /dev/srN | -i <iso|dir>...] [-w <workdir>] [
 `-w/--workdir` is optional for `create` and `extract` — it defaults to `<output>/.bd-archive-work/` (hidden, auto-removed on success). Override only when you want scratch on tmpfs/RAM. `burn` reads ISOs from `-i <input>` (the directory `create` wrote to) and has no separate workdir.
 
 External binaries required at runtime, enforced per-subcommand via `check_deps()`:
-- `create`: `dar`, `par2`, `mkisofs`, `dvd+rw-mediainfo`, plus `udisksctl` when `--pack-with` is used (loop-mounts the leftover ISO)
+- `create -m dar`: `dar`, `par2`, `mkisofs`, `dvd+rw-mediainfo`, plus `udisksctl` when `--pack-with` is used (loop-mounts the leftover ISO)
+- `create -m raw`: `par2`, `mkisofs`, plus `dvd+rw-mediainfo` only without `-b` and `exiftool` only with `--order-by content-date`; no dar dependency
 - `burn`: `growisofs`, `dvd+rw-mediainfo`
-- `verify`: `par2`, plus `udisksctl` when the target is an `.iso` file (loop-mount)
+- `verify`: `par2` only when PAR2 indices exist; otherwise SHA-512 runs in Python. ISO files additionally require `udisksctl` (loop-mount).
 - `extract`: `dar`, `par2`, plus `udisksctl` when `-i/--iso` is used (loop-mounts each image)
 
 `udisksctl` is also used as a Polkit-based mount fallback in `DiscIO.mount` when plain `mount` fails (no permission). `mount`, `umount`, `eject` are NOT enforced — assumed to be present as part of util-linux. `lsof` is optional, used by `tools.lsof.find_device_holders` for diagnostics when the burn device is busy; gracefully no-ops if missing. Python dep: `argcomplete>=3.0` (pulled via `pyproject.toml`, used for shell tab-completion).
 
-`verify` exits with `VerifyResult.value` (0=OK, 1=REPAIRABLE, 2=BROKEN) — useful for scripting. A target with **no par2 files at all** is BROKEN (exit 2), not OK: "nothing verifiable" must not pass, e.g. when the wrong disc is mounted. `extract` exits with `1` whenever it wrote a `corrupted-files.txt` (per-file Bad CRC from dar OR slices that failed sha512+par2) **or a `missing-files.txt`** (content whose slice was not supplied — see partial restores below), `0` on a fully clean restore.
+`create -r 0` and `create -r none` skip PAR2 generation and its dependency in both modes, retaining SHA-512 checksums. The omitted-option default is 5% in both modes (set in `cmd_create`); `-r` is exact and the rest of each disc stays free. `--fill-recovery` (both modes) additionally fills each disc's free space with PAR2, skipped with a `fill_skipped_message` notice when it would add less than 0.5% of the disc's data (`share.fill_worthwhile`, `FILL_MIN_PERMILLE`). `-r 0 --fill-recovery` fills only free space; `-r none --fill-recovery` is rejected. Raw fills via `_plan_auto_recovery` (sparse placeholders measured with mkisofs, at least the `-r` blocks). DAR uses one rule for every slice, inside the `-E` hook right after the slice is written: `sizing.dar_recovery_bytes(actual slice size, slice_available(...), minimum, fill)` with `dar_fill_layout` counting 68-byte packet headers; the hook gets the per-disc budget through `BD_ARCHIVE_SLICE_AVAILABLE`/`BD_ARCHIVE_FIRST_SLICE_AVAILABLE`, so PAR2 is still computed once per slice from the page cache. The slice-sizing reserve (catalog estimate + `PAR2_AND_MISC_OVERHEAD`) stays unused; the final fit check remains the gate. `-r` accepts a whole percentage or a fixed size per disc (`500M`, `2G`); `archive/share.py` parses `-r` and `--max-free` alike, and DAR slices get fixed sizes through explicit PAR2 block counts in `_par2_helper`.
+
+`verify` exits with `VerifyResult.value` (0=OK, 1=REPAIRABLE, 2=BROKEN) — useful for scripting. Without PAR2, it falls back to SHA-512. Missing, empty or malformed checksums and missing or damaged payloads are BROKEN (exit 2): "nothing verifiable" must not pass, e.g. when the wrong disc is mounted. SHA-512 cannot repair data. `extract` exits with `1` whenever it wrote a `corrupted-files.txt` (per-file Bad CRC from dar OR slices that failed sha512+par2) **or a `missing-files.txt`** (content whose slice was not supplied — see partial restores below), `0` on a fully clean restore.
 
 ## Package layout
 
@@ -67,12 +190,17 @@ src/bd_archive/
 │   ├── checksums.py    # sha512 verify (verify_slice per-file, used by extract on staging)
 │   ├── config.py       # ArchiveConfig (incl. generation, dar_name), write_readme
 │   ├── dar_archive.py  # DarArchive (slices, catalog, work-dir layout) + parse_dar_filename (chain/gen detection) + dar_basename + slice_number + find_disc_archives/DiscArchive (foldered vs legacy-flat disc discovery)
-│   ├── disc.py         # DiscIO (mount/mount_with_retry/umount/eject/wait_for_disc_ready/burn) + find_sg_device + loop_mounted/LoopMountError (shared ISO loop-mount ctx used by create --pack-with, verify <iso>, extract --iso)
+│   ├── disc.py         # DiscIO (mount/mount_with_retry/umount/eject/burn) + wait_for_burned_disc/iso_volume_label + find_sg_device + loop_mounted/LoopMountError (shared ISO loop-mount ctx used by create --pack-with, verify <iso>, extract --iso)
+│   ├── plan.py         # raw units (make_units), fill orders, three-strategy planner (proposals/fill/improve), disorder score
+│   ├── plan_sizing.py  # DiscLayout + measure(): sparse-tree size of one candidate raw disc in the v3 layout
+│   ├── raw.py          # raw inventory (scan_raw_source/scan_attachment), checksum manifest, PAR2 sizing, reserved root names
+│   ├── staging.py      # raw disc tree: reflink/hardlink/verified copy (stage), space check, remove_units
 │   ├── sizing.py       # compute_slice_bytes, measure_compression_ratio
 │   ├── source_scan.py  # SourceScan + scan_source; SourceFile + list_source_files (auto-defer pool); scan_delta_bytes (incremental preview)
 │   └── verify.py       # verify_disc()
 └── commands/           # one file per subcommand
-    ├── create.py
+    ├── create.py       # dispatch; DAR creation
+    ├── create_raw.py   # raw planning preview, disc build, source cleanup prompt
     ├── burn.py
     ├── verify.py
     └── extract.py
@@ -82,14 +210,16 @@ Layering: `commands/` → `archive/` → `tools/` → `shell/`. Lower layers nev
 
 ## Architecture (v5: build-then-burn separation)
 
+**Raw single-disc mode (default):** `create` / `create -m raw` dispatches to `commands/create_raw.py` before dar dependency checks (planning: see the workflow section above). `archive/raw.py` inventories regular files/directories, rejecting links, special files and line-break filenames; stat signatures detect source changes before staging, and a tree signature of the staged payload detects changes during hashing, PAR2 and measurement. **On-disc layout v3:** `<name>/` (the `-n` value, also the volume label) holds the selected units with source-relative paths; attachments sit beside it; `README.txt` stays visible at the root with a `FILES` list of the disc root (payload folder, attachments, the hidden `.bd-archive/` folder); `.bd-archive/` holds `checksums.sha512`, `recovery.par2`, recovery volumes and the `raw-v3` marker. Attachment names must not collide (case-insensitive) with `-n`, `README.txt`, `.bd-archive` or the legacy v2 root metadata names (`is_reserved_root_name`). Checksums and PAR2 record disc-relative paths; `par2.create_disc` runs with `-B<disc-root>` over `<name>/*` and each attachment that holds data. The README is written after PAR2 and is covered by neither. `verify_disc` detects v3 by its marker first (payload = everything outside `.bd-archive/` except the root README), then legacy v2 (root `recovery.par2`/`checksums.sha512`, root metadata names excluded) and legacy v1 (`.bd-archive/` metadata, root payload); it verifies only the disc recovery index (payload `.par2` files are ordinary data). Without PAR2 it checks the complete payload against the SHA-512 manifest. Empty files/directories are preserved but not PAR2-protected. `mkisofs -print-size` after PAR2 and a post-build size check enforce a single-disc hard limit; the folder manifest or `images/disc_0001.iso` is published only after these checks. Compression, incrementals, packing and fill-level deferral require `-m dar`. `-m/--mode raw|dar` replaces the old `--raw` flag. `extract` remains dar-specific; raw files open/copy directly, with manual repair on a writable copy documented in the wiki (READMEs contain no commands). `burn` permits unused space for any single-image set, while retaining the too-small check; the oversize-media guard still applies to multi-image sets.
+
 Four subcommands form a pipeline. `create` previews disc count + last-disc fill before prompting for confirmation, so users can dry-run sizing without committing.
 
-1. **`create`** (`commands/create.py`) reads disc capacity via `tools.mediainfo.detect_disc_capacity` (or `args.bytes`), scans the source, and computes slice sizing plus a disc-count estimate (optionally measuring the compression ratio via `--sample`). The internal dar archive name is `<-n value>-gen<N>` where N is 1 for a full archive and `base_gen + 1` for an incremental against `--base <catalog.dar>` (base gen parsed from the catalog filename via `archive.dar_archive.parse_dar_filename`, which also handles legacy pre-`-gen<N>` filenames as gen 1). Volume labels are `<truncated_name>_G<NN>_<NNNN>`, with a trailing `+` on a packed disc (`--pack-with`) — the name truncation budget is computed from the actual suffix length against `ISO9660_VOLUME_LABEL_MAX` (32); filenames inside the ISO keep the full name (a `--name` longer than 27 chars — `ISO9660_VOLUME_LABEL_MAX − 5` — is rejected outright). When `--base` is set, `tools.dar.list_catalog_paths` parses `dar -l` output to get the set of paths already in the predecessor, and `archive.source_scan.scan_delta_bytes` re-scans the source counting only new/modified files for the preview's archive-size estimate. The user confirms via `prompt_yn` before any heavy work begins (skip with `-y`). Then runs `tools.dar.create_sliced` with `--hash sha512 --min-digits 4 -Q` (plus `-z<algo>[:level] -am` when compression is enabled, `-A <ref_catalog>` for incrementals, `-P <path>` per excluded file from auto-defer) to slice the source into per-disc-sized `.dar` files in `<workdir>/tmp/`. par2 is generated **inline** via dar's `-E` hook (`bd_archive._par2_helper`) — the hook fires after each slice is fully written, so par2 reads the slice while it is still hot in the OS page cache, eliminating most SSD read traffic of the create phase. The helper receives the slice dir + basename via `BD_ARCHIVE_SLICE_DIR`/`BD_ARCHIVE_SLICE_BASENAME` environment variables (inherited through dar's `/bin/sh`) rather than `%p`/`%b` macros, which dar substitutes literally into the shell command where no quoting survives hostile paths; only `%N` (always digits) is passed inline. `-n` is validated up front (`_validate_name`: safe charset, no `-catalog` substring, no trailing `-gen<N>` — either would break the filename-based slice discovery), and create refuses to run if `<output>/images/` already contains `disc_*.iso` from a previous run (burn would pick them up). After dar completes, the catalog is isolated. For each slice in order: regenerate `README.txt` with the right disc number + generation and call `tools.mkisofs.build` (mkisofs `-iso-level 3 -udf -V <label> -publisher "bd-archive v<ver>" -input-charset utf-8 -graft-points`) to assemble `<output>/images/disc_NNNN.iso` directly from in-place files (no staging copies). **On-disc layout is foldered (v1.1+):** every file is grafted into a top-level folder named after the dar basename (`<name>-gen<N>/`) — slice, par2, sha512, and that archive's `README.txt`; there are no top-level files. extract/verify also still read pre-v1.1 flat discs (files at the root). **Catalog files go onto Disc 1 only** — discs 2..N carry only their slice + par2 + README; the dar slice on the last disc embeds the master catalog at its end (dar default), so every set still has two spatially separated catalog copies. After all ISOs are built, the isolated catalog is also copied to `<output>/<name>-gen<N>-catalog.*.dar` (plus its `.sha512` sidecar) so the user can keep it in their regular backup and use it as `--base` for future generations. The ISO file size is checked against the format-aware writable capacity as a hard limit; a missing par2 file (helper silently failed) hard-errors. After each ISO is built, the slice + par2 are deleted from `tmp/`; once all slices are processed, `tmp/` is wiped entirely. If `-w` was not supplied, the default `<output>/.bd-archive-work/` is also removed, so `<output>` ends up containing only `images/disc_*.iso` and the persisted catalog.
+1. **`create -m dar`** (`commands/create.py`) reads disc capacity via `tools.mediainfo.detect_disc_capacity` (or `args.bytes`), scans the source, and computes slice sizing plus a disc-count estimate (optionally measuring the compression ratio via `--sample`). The internal dar archive name is `<-n value>-gen<N>` where N is 1 for a full archive and `base_gen + 1` for an incremental against `--base <catalog.dar>` (base gen parsed from the catalog filename via `archive.dar_archive.parse_dar_filename`, which also handles legacy pre-`-gen<N>` filenames as gen 1). Volume labels are `<truncated_name>_G<NN>_<NNNN>`, with a trailing `+` on a packed disc (`--pack-with`) — the name truncation budget is computed from the actual suffix length against `ISO9660_VOLUME_LABEL_MAX` (32); filenames inside the ISO keep the full name (a `--name` longer than 27 chars — `ISO9660_VOLUME_LABEL_MAX − 5` — is rejected outright). When `--base` is set, `tools.dar.list_catalog_paths` parses `dar -l` output to get the set of paths already in the predecessor, and `archive.source_scan.scan_delta_bytes` re-scans the source counting only new/modified files for the preview's archive-size estimate. The user confirms via `prompt_yn` before any heavy work begins (skip with `-y`). Then runs `tools.dar.create_sliced` with `--hash sha512 --min-digits 4 -Q` (plus `-z<algo>[:level] -am` when compression is enabled, `-A <ref_catalog>` for incrementals, `-P <path>` per excluded file from auto-defer) to slice the source into per-disc-sized `.dar` files in `<workdir>/tmp/`. par2 is generated **inline** via dar's `-E` hook (`bd_archive._par2_helper`) — the hook fires after each slice is fully written, so par2 reads the slice while it is still hot in the OS page cache, eliminating most SSD read traffic of the create phase. The helper receives the slice dir + basename via `BD_ARCHIVE_SLICE_DIR`/`BD_ARCHIVE_SLICE_BASENAME` environment variables (inherited through dar's `/bin/sh`) rather than `%p`/`%b` macros, which dar substitutes literally into the shell command where no quoting survives hostile paths; only `%N` (always digits) is passed inline. `-n` is validated up front (`_validate_name`: safe charset, no `-catalog` substring, no trailing `-gen<N>` — either would break the filename-based slice discovery), and create refuses to run if `<output>/images/` already contains `disc_*.iso` from a previous run (burn would pick them up). After dar completes, the catalog is isolated. For each slice in order: regenerate `README.txt` with the right disc number + generation and call `tools.mkisofs.build` (mkisofs `-iso-level 3 -udf -V <label> -publisher "bd-archive v<ver>" -input-charset utf-8 -graft-points`) to assemble `<output>/images/disc_NNNN.iso` directly from in-place files (no staging copies). **On-disc layout is foldered (v1.1+):** every file is grafted into a top-level folder named after the dar basename (`<name>-gen<N>/`) — slice, par2, sha512, and that archive's `README.txt`; there are no top-level files. extract/verify also still read pre-v1.1 flat discs (files at the root). **Catalog files go onto Disc 1 only** — discs 2..N carry only their slice + par2 + README; the dar slice on the last disc embeds the master catalog at its end (dar default), so every set still has two spatially separated catalog copies. After all ISOs are built, the isolated catalog is also copied to `<output>/<name>-gen<N>-catalog.*.dar` (plus its `.sha512` sidecar) so the user can keep it in their regular backup and use it as `--base` for future generations. The ISO file size is checked against the format-aware writable capacity as a hard limit; a missing par2 file (helper silently failed) hard-errors. After each ISO is built, the slice + par2 are deleted from `tmp/`; once all slices are processed, `tmp/` is wiped entirely. If `-w` was not supplied, the default `<output>/.bd-archive-work/` is also removed, so `<output>` ends up containing only `images/disc_*.iso` and the persisted catalog.
 
    **Auto-defer** (`--min-last-disc-fill PERCENT`): when the projected last-disc fill is below PERCENT, the newest-by-mtime files are pushed to a future generation until either the threshold is met or the candidate pool is exhausted. For incrementals (`--base` given), the pool is "files whose relative path is not in the base catalog" — strictly conservative, so an already-archived file whose mtime has drifted on disk is never lost. For full archives (no `--base`), the pool is "all source files" with a loud warning that deferred files won't be archived anywhere until a later incremental picks them up. Deferred files become `-P <relpath>` flags on dar, glob-escaped by `tools.dar._glob_escape` — dar's `-P` masks are glob patterns, so an unescaped `[2024] trip/x.jpg` would exclude the wrong file. The preview block shows count, byte total, oldest mtime, and a sample of deferred paths before the confirm prompt.
 
    **Pack-with** (`--pack-with <disc.iso>`): packs the contents of a previous archive's **unburned** last-disc ISO onto this archive's disc 1, so a partial leftover disc gets filled instead of wasted. The leftover is loop-mounted via udisksctl (`_loop_mounted` in `commands/create.py`) twice: briefly at startup for inspection/validation (`_inspect_pack_iso` — must contain dar slices, must not contain this run's own `<name>-gen<N>` basename), and again only while disc 1's combined image is built. Sizing: the first slice gets its own budget `compute_slice_bytes(sizing_target − pack_iso_size, …)` fed to dar as `-S` (discs 2..N keep the full `-s` size); using the leftover *ISO's file size* over-counts its contents by the ISO metadata, which keeps the budget strictly conservative — the post-build hard fit check stays the real gate. `_pack_graft_entries` passes foldered-source folders through unchanged and re-folders legacy flat root files under their dar basename, so the combined disc is uniformly foldered (a previously-packed disc cascades). Same-chain packing works: a gen-N leftover + `--base` gen-N+1 yields one disc carrying both generations, and extract collects both in a single insertion. The summary warns that the original leftover ISO is **superseded** and must not be burned. `burn` is untouched — the combined image is an ordinary single-session ISO.
-2. **`burn`** (`commands/burn.py`) iterates `<input>/images/disc_*.iso` lexically and burns each via `growisofs -use-the-force-luke=spare=none -dvd-compat -Z dev=image.iso` — a byte-for-byte ISO write, no on-the-fly mkisofs, so what's in the ISO file is exactly what ends up on disc. Volume label, publisher, file layout are all already in the file. Pre-burn fit check is **two-sided**: rejects discs too small for this ISO AND discs more than `DISC_OVERSIZE_TOLERANCE` (= 5%) larger than the **set's largest ISO** — guards against wasting a 50 GB BD-DL on a 25 GB-sized set while still letting a partially-filled last disc burn on the same media class as the rest. `--skip-fit-check` disables both directions. SIGINT is trapped during the burn itself: a first `Ctrl+C` warns and is ignored (cancelling mid-burn coasters the disc), a second within `BURN_ABORT_GRACE_S` (= 5 s) terminates growisofs and bubbles up as `KeyboardInterrupt`. growisofs runs in its own session (`start_new_session=True`) so the tty's SIGINT does not reach it directly. growisofs's default post-burn tray eject is deliberately kept (we do **not** pass `notray`) — it's the only reliable way on Linux to invalidate the kernel's cached "Blank BD-R" view of the medium, without which `mount` keeps seeing the pre-burn blank state and udisks2 reports the disc as not-mountable. `DiscIO.wait_for_disc_ready` then waits for the disc to be re-loaded: tray-load drives get `eject -t` (close-tray) retried on the `_CLOSE_TRAY_SCHEDULE_S` schedule (`0, 5, 15, 30, 50` s — five attempts with 5/10/15/20s spacing); slim drives that can't motor the tray fall through to passive polling on `drive_status` (no prompt, no hard timeout — user pushes the disc in, Ctrl+C aborts). The post-burn verify mounts via `mount_with_retry` (polls up to `POST_BURN_MOUNT_TIMEOUT` = 60 s), then runs `verify_disc` and accepts only `VerifyResult.OK` — REPAIRABLE on a just-burned disc means it starts life pre-damaged and is treated as a failed burn; a mount failure or any non-OK result loops with a `Re-insert the disc … press Enter to retry` prompt as a last-resort safety net. Resumable via `--start N`; per-disc resume hints are logged on every cancel/error path. Catches `DeviceBusyError` from `tools/growisofs.py` (sg device locked) and offers an interactive retry — `tools.lsof.find_device_holders` is consulted to name the holding processes when available.
+2. **`burn`** (`commands/burn.py`) iterates `<input>/images/disc_*.iso` lexically and burns each via `growisofs -use-the-force-luke=spare=none -dvd-compat -Z dev=image.iso` — a byte-for-byte ISO write, no on-the-fly mkisofs, so what's in the ISO file is exactly what ends up on disc. Volume label, publisher, file layout are all already in the file. Pre-burn fit check is **two-sided**: rejects discs too small for this ISO AND discs more than `DISC_OVERSIZE_TOLERANCE` (= 5%) larger than the **set's largest ISO** — guards against wasting a 50 GB BD-DL on a 25 GB-sized set while still letting a partially-filled last disc burn on the same media class as the rest. `--skip-fit-check` disables both directions. SIGINT is trapped during the burn itself: a first `Ctrl+C` warns and is ignored (cancelling mid-burn coasters the disc), a second within `BURN_ABORT_GRACE_S` (= 5 s) terminates growisofs and bubbles up as `KeyboardInterrupt`. growisofs runs in its own session (`start_new_session=True`) so the tty's SIGINT does not reach it directly. growisofs's default post-burn tray eject is deliberately kept (we do **not** pass `notray`) — it's the only reliable way on Linux to invalidate the kernel's cached "Blank BD-R" view of the medium, without which `mount` keeps seeing the pre-burn blank state and udisks2 reports the disc as not-mountable. `wait_for_burned_disc` then waits for the burned disc in any drive (see above): unless `--no-close-tray`, tray-load burners get `eject -t` (close-tray) retried on the `_CLOSE_TRAY_SCHEDULE_S` schedule (`0, 5, 15, 30, 50` s — five attempts with 5/10/15/20s spacing); slim drives that can't motor the tray fall through to passive polling on `drive_status` (no prompt, no hard timeout — user pushes the disc in, Ctrl+C aborts). The post-burn verify mounts via `mount_with_retry` (polls up to `POST_BURN_MOUNT_TIMEOUT` = 60 s), then runs `verify_disc` and accepts only `VerifyResult.OK` — REPAIRABLE on a just-burned disc means it starts life pre-damaged and is treated as a failed burn; a mount failure or any non-OK result loops with a `Re-insert the disc … press Enter to retry` prompt as a last-resort safety net. Resumable via `--start N`; per-disc resume hints are logged on every cancel/error path. Catches `DeviceBusyError` from `tools/growisofs.py` (sg device locked) and offers an interactive retry — `tools.lsof.find_device_holders` is consulted to name the holding processes when available.
 3. **`verify`** (`commands/verify.py`) dispatches on target type: block device → mount; directory → check directly; **`.iso` file → loop-mount via `tools.udisks.loop_setup` + check + tear down**. The ISO branch makes pre-burn dry-run trivial: run `create`, then `verify images/disc_0001.iso` to confirm the image is internally consistent before touching media. `verify_disc` discovers par2 indices recursively (`rglob`), so foldered discs, legacy flat discs, and packed discs (all archives checked in one pass) work alike.
 4. **`extract`** (`commands/extract.py`) is **chain-aware**: it restores all generations of a chain in a single invocation. Where the discs come from is behind a small source object — `_DeviceSource` (physical drive: prompt for disc 1, auto-poll afterwards, eject after each) or `_IsoSource` (`-i/--iso`: a fixed list of images, each loop-mounted via `archive.disc.loop_mounted`, no prompting, no eject) — both offering `open_next(target)` / `reopen_current(disc_num)` (the par2-repair re-mount) / `close_current()`, so the whole per-disc pipeline below is source-agnostic. `open_next` returning `None` means "no more discs" ('e' pressed / image list exhausted); `_resolve_iso_paths` expands directories to their sorted `disc_*.iso` (or `<dir>/images/*`) and de-duplicates. The output dir must be empty (modulo workdir + the two report files) or a previous extract target: `_check_output_dir` refuses foreign content up front — dar runs with `-wa`, so collisions would be silently overwritten. A `.bd-archive-extract` marker (`EXTRACT_MARKER_NAME`, content: the chain name) is written at chain adoption; on a re-run it must match the inserted discs' chain (mismatch aborts), which allows exactly the repair/resume case and, on packed discs, short-circuits the chain picker. Each disc is resolved via `archive.dar_archive.find_disc_archives` — per-archive top-level folders on foldered (v1.1+) discs, root files on legacy flat discs, with chain/gen always parsed from the slice *filenames* (folder names are only a location hint). On the first disc, a single chain is adopted automatically; a packed disc carrying several chains triggers a numbered picker (`_prompt_chain`). Once the chain is adopted, foreign archives are ignored with a notice, and several generations of the wanted chain on one packed disc (gen-N tail + gen-N+1 head) all stage in a single insertion. Per-generation state (`catalogs_verified: dict[int, bool]`, `gen_basenames: dict[int, str]`) covers legacy bare-name basenames (`<name>`) vs new-format `<name>-gen<N>`. For each disc: copy slice + sha512 sidecar (and that generation's catalog, re-copied each disc until one verifies intact) to staging in a single disc-read pass — par2 is **not** copied — then eject. The par2 repair path re-resolves each slice's on-disc directory (`DiscArchive.rel_dir`) on the re-mount. Per-gen catalog verification runs `_verify_catalog_on_staging` over slices matching `<gen_basename>-catalog.*.dar`; failing slices get deleted so the next disc of the same gen can refetch. Slice verification via SHA-512, par2 fetch + repair on damage (same per-slice logic as before). After each disc, `_wait_for_next_disc` auto-polls the drive for the next disc (spinner + `drive_status`, single-key stdin via `ui.keypress` in cbreak mode); pressing `e` stops collecting and starts extraction. Before extraction, a non-contiguous generation set (gaps, or a chain starting above gen 1) triggers a warning + confirm prompt — a skipped generation means missing file contents and unapplied deletions. Once stopped, `tools.dar.extract` runs **once per generation in order**, every generation with `overwrite=True` (passes `-wa` to dar): later gens replace earlier gens' file versions, and a re-run into a non-empty output dir (the documented corruption-repair path) replaces stale/truncated files instead of silently keeping them (dar's overwrite prompt would otherwise be auto-answered negatively, see the no-terminal note below). dar's chain-restore semantics handle deletions recorded in later generations. dar 2.7 exits 0 even when per-file CRC errors occur, so the wrapper parses `Error while restoring <path> : Bad CRC` lines into a list. If any gen's extract exits non-zero (and did not merely run out of slices, see below), `cmd_extract` aborts with a manual-retry hint. If `corrupted_files` OR `unrepairable_slices` is non-empty across all gens, `<output>/corrupted-files.txt` is written and `cmd_extract` exits 1. The output dir still contains whatever dar managed to extract — best-effort, never silently corrupt.
 
@@ -108,7 +238,7 @@ Four subcommands form a pipeline. `create` previews disc count + last-disc fill 
 
 The build-then-burn separation makes mid-burn sizing failures **constructively impossible**: the ISO exists and is size-checked before any drive is touched. `burn` is a pure file-to-device copy.
 
-`archive/verify.py:verify_disc` is shared between standalone `verify` (block device / dir / ISO file) and the post-burn check inside `burn`. It is **par2-only**: par2 is self-verifying (each packet carries an MD5), so a single par2 pass catches both slice corruption and damage to the par2 files themselves — running sha512 alongside it would just double the disc-read time without expanding coverage. The `.sha512` sidecars dar emits stay on disc; they're used by `extract`, which goes per-slice via `archive/checksums.py:verify_slice` (sha512 on local staging) and reaches for `tools.par2` only when a slice fails — this avoids reading the disc multiple times and surfaces *which* slice is damaged, not just whether the disc as a whole is repairable.
+`archive/verify.py:verify_disc` is shared between standalone `verify` (block device / dir / ISO file) and the post-burn check inside `burn`. PAR2 remains preferred for protected data: a single pass checks both data and recovery packets, without an additional SHA-512 payload read. Without the raw recovery index, verification reads `.bd-archive/checksums.sha512` relative to the disc root and requires coverage of every payload file. Unprotected DAR slices and catalogs use their sibling `.sha512` files; mixed protected/unprotected archives on packed or legacy flat discs are checked together. PAR2 failures never fall back to SHA-512 to mask recovery damage. The checksum reader supports GNU filename escapes, rejects paths outside its base directory, and reports byte progress. `extract` continues to use `archive/checksums.py:verify_slice` on staging and fetches PAR2 only when a slice fails.
 
 ### Slice sizing (`archive/sizing.py`)
 
@@ -126,7 +256,7 @@ No metadata file connects `create` to `burn`. `cmd_burn` derives disc count from
 
 ### Subprocess wrapper
 
-`shell/runner.py:run()` has three output modes. **Default** streams subprocess output line-by-line with a `[label]` prefix — fine for tools that emit `\n`-terminated lines. **`capture=True`** buffers stdout/stderr into the returned `CompletedProcess` so callers can parse it. **`passthrough=True`** lets the child inherit our stdout/stderr directly — needed for tools that paint progress via `\r` (par2 verify/repair: "Scanning: X%" updates rewrite a single line, which the default streamer would buffer until the next `\n`). par2's exit codes are precise (0=OK, 1=REPAIRABLE, 2=BROKEN) so `tools.par2.verify` reads the result from the return code and doesn't need to capture stdout. `check=True` raises `CalledProcessError`; pass `check=False` when a non-zero exit is informational rather than fatal.
+`shell/runner.py:run()` has three output modes. **Default** streams subprocess output line-by-line with a `[label]` prefix — fine for tools that emit `\n`-terminated lines. **`capture=True`** buffers stdout/stderr into the returned `CompletedProcess` so callers can parse it. **`passthrough=True`** lets the child inherit our stdout/stderr directly — needed for tools that paint progress via `\r` (par2 repair: "Scanning: X%" updates rewrite a single line, which the default streamer would buffer until the next `\n`). **`output_transform=`** streams `\r`- and `\n`-terminated records through a callable instead; `tools.par2.verify` uses `ui.par2_progress.Par2ScanProgress` to turn par2's per-file `Opening:`/`Target:`/`Could not read` output into one live scan line (progress, throughput, ETA, file being read) plus permanent `[WARN]` lines for damaged, missing and unreadable files, and calls its `finish()` after par2 exits. `Par2CreateProgress` does the same for `par2 create` (`tools.par2.create_disc` and, via the `[par2]`-labelled hook output relayed inside DAR's output, `tools.dar.create_sliced`): one live line for Opening/Constructing/Processing, with throughput and ETA from block size × source block count; the default streaming mode flushes each line so relayed hook output arrives live. par2's exit codes are precise (0=OK, 1=REPAIRABLE, 2=BROKEN) so `tools.par2.verify` reads the result from the return code and doesn't need to capture stdout. `check=True` raises `CalledProcessError`; pass `check=False` when a non-zero exit is informational rather than fatal.
 
 SIGINT handling: children share the parent's process group, so a tty Ctrl+C reaches them too. The wrapper waits up to 5 s for the child to exit, then escalates `terminate()` → wait 5 s → `kill()`. `_check_sigint` converts `returncode == -SIGINT` into `KeyboardInterrupt` on the way out, so the top-level handler in `cli.py` emits a single uniform cancel banner (exit 130) instead of a noisy `CalledProcessError`. `tools/growisofs.py` and `tools/dar.py` opt out of this default in different ways: growisofs runs in `start_new_session=True` and installs its own two-press SIGINT handler so a single accidental Ctrl+C does not coaster a BD-R; dar shares our group so it gets the user's SIGINT directly and we just join + escalate.
 

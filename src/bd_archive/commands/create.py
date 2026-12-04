@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from bd_archive import __version__
-from bd_archive.archive.config import ArchiveConfig, write_readme
+from bd_archive.archive.config import ArchiveConfig
 from bd_archive.archive.dar_archive import (
     DarArchive,
     dar_basename,
@@ -16,13 +16,29 @@ from bd_archive.archive.dar_archive import (
     parse_dar_filename,
 )
 from bd_archive.archive.disc import LoopMountError, loop_mounted
-from bd_archive.archive.sizing import compute_slice_bytes, measure_compression_ratio
+from bd_archive.archive.disc_folder import (
+    check_output_available,
+    prepare_folder,
+    save_disc_set,
+    tree_signature,
+)
+from bd_archive.archive.readme import write_readme
+from bd_archive.archive.share import FILL_MIN_PERMILLE, fill_skipped_message, parse_redundancy
+from bd_archive.archive.sizing import (
+    compute_slice_bytes,
+    dar_fill_layout,
+    dar_recovery_bytes,
+    disc_write_bytes,
+    measure_compression_ratio,
+    slice_available,
+)
 from bd_archive.archive.source_scan import (
     SourceFile,
     list_source_files,
     scan_delta_bytes,
     scan_source,
 )
+from bd_archive.commands.create_raw import cmd_create_raw
 from bd_archive.constants import (
     DISC_END_MARGIN,
     ISO9660_LABEL_NAME_MAX,
@@ -35,6 +51,7 @@ from bd_archive.tools import mkisofs
 from bd_archive.tools.dar import list_catalog_paths
 from bd_archive.tools.mediainfo import detect_disc_capacity
 from bd_archive.tools.optical import resolve_device
+from bd_archive.tools.software import software_info
 from bd_archive.ui.logger import log
 from bd_archive.ui.prompts import prompt_yn
 
@@ -100,9 +117,10 @@ def _resolve_base(base_arg: str, archive_name: str) -> tuple[Path, int]:
 
 @contextlib.contextmanager
 def _loop_mounted(iso_path: Path):
-    """Loop-mount a --pack-with ISO, exiting with a readable error on
-    failure. Used twice: briefly for inspection, then while disc 1's
-    combined image is built."""
+    """Open a --pack-with folder or loop-mount an ISO with readable errors."""
+    if iso_path.is_dir():
+        yield iso_path
+        return
     try:
         with loop_mounted(iso_path, prefix="bd-pack-") as mounted:
             yield mounted
@@ -112,25 +130,25 @@ def _loop_mounted(iso_path: Path):
 
 
 def _inspect_pack_iso(pack_path: Path, new_dar_name: str) -> set[str]:
-    """Briefly loop-mount a --pack-with ISO and catalogue its archives.
+    """Inspect a --pack-with disc folder or ISO and catalogue its archives.
 
     Returns the set of dar basenames found inside. Exits with a
     user-readable error when the path is missing, contains no dar
     slices, or already holds an archive with this run's basename (same
     name + generation would collide on the combined disc).
     """
-    if not pack_path.is_file():
+    if not pack_path.is_file() and not pack_path.is_dir():
         log.error(f"--pack-with path does not exist: {pack_path}")
         sys.exit(1)
     with _loop_mounted(pack_path) as mounted:
         archives = find_disc_archives(mounted)
     if not archives:
-        log.error(f"--pack-with ISO contains no dar slices: {pack_path}")
+        log.error(f"--pack-with input contains no dar slices: {pack_path}")
         sys.exit(1)
     basenames = {a.basename for a in archives}
     if new_dar_name in basenames:
         log.error(
-            f"--pack-with ISO already contains '{new_dar_name}' — the new archive's "
+            f"--pack-with input already contains '{new_dar_name}' — the new archive's "
             f"files would collide on the combined disc. Use a different -n, or "
             f"--base to bump the generation."
         )
@@ -160,38 +178,65 @@ def _pack_graft_entries(pack_mount: Path) -> list[tuple[str, Path]]:
     return entries
 
 
+def _filled_redundancy(size: int, slice_size: int) -> str:
+    """Actual recovery of a slice extended by --fill-recovery, as created by the hook."""
+    block_size, count = dar_fill_layout(size, slice_size)
+    recovery = block_size * count
+    return f"{100 * recovery / slice_size:.2f}% ({human_bytes(recovery)})"
+
+
 def cmd_create(args):
-    deps = ["dar", "par2", "mkisofs", "dvd+rw-mediainfo"]
-    if args.pack_with is not None:
+    fill = getattr(args, "fill_recovery", False)
+    if fill and args.redundancy is not None and args.redundancy.text.lower() == "none":
+        log.error(
+            "--fill-recovery cannot be combined with -r none; use -r 0 to fill free space only"
+        )
+        sys.exit(1)
+    if args.redundancy is None:
+        args.redundancy = parse_redundancy("5")
+    if args.mode == "raw":
+        _validate_name(args.name)
+        if len(args.name) > ISO9660_VOLUME_LABEL_MAX - 5:
+            log.error(f"--name must be at most {ISO9660_VOLUME_LABEL_MAX - 5} characters")
+            sys.exit(1)
+        cmd_create_raw(args)
+        return
+    raw_only = [
+        flag
+        for flag, active in (
+            ("--group-by", hasattr(args, "group_by")),
+            ("--order-by", hasattr(args, "order_by")),
+            ("--max-free", getattr(args, "max_free", None) is not None),
+            ("--attach", bool(getattr(args, "attach", None))),
+        )
+        if active
+    ]
+    if raw_only:
+        log.error(f"DAR mode cannot be combined with {', '.join(raw_only)}; these require -m raw")
+        sys.exit(1)
+    if args.compression is None:
+        args.compression = "zstd"
+    deps = ["dar", "mkisofs", "dvd+rw-mediainfo"]
+    if not args.redundancy.disabled or fill:
+        deps.append("par2")
+    if args.pack_with is not None and not Path(args.pack_with).is_dir():
         # --pack-with loop-mounts the leftover ISO via udisksctl.
         deps.append("udisksctl")
     check_deps(*deps)
+    software = software_info(
+        [tool for tool in deps if tool != "dvd+rw-mediainfo" or args.bytes is None]
+    )
 
     if not 0 <= args.min_last_disc_fill <= 100:
         log.error(f"--min-last-disc-fill must be 0-100, got {args.min_last_disc_fill}")
         sys.exit(1)
 
-    # par2 needs at least 1%; values above 100% make no sense for FEC.
-    # Out-of-range values previously failed only hours in — a negative
-    # one even made compute_slice_bytes size slices LARGER than the disc.
-    if not 1 <= args.redundancy <= 100:
-        log.error(f"--redundancy must be 1-100, got {args.redundancy}")
-        sys.exit(1)
-
     _validate_name(args.name)
 
-    # Refuse to build into an images dir that already holds disc images:
-    # burn globs images/disc_*.iso, so a stale ISO from a previous or
-    # cancelled run would get burned alongside (or instead of) the new
-    # set without anyone noticing.
-    stale_isos = sorted(Path(args.output, "images").glob("disc_*.iso"))
-    if stale_isos:
-        log.error(
-            f"{Path(args.output, 'images')} already contains {len(stale_isos)} "
-            f"disc image(s) from a previous run (e.g. {stale_isos[0].name})."
-        )
-        log.info("burn would pick them up together with the new set. Burn or")
-        log.info("delete them first, or choose a different -o output directory.")
+    try:
+        check_output_available(Path(args.output))
+    except ValueError as exc:
+        log.error(str(exc))
         sys.exit(1)
 
     # Hard cap matches the pre-Phase-2 label format (32 - 5) so existing
@@ -224,14 +269,21 @@ def cmd_create(args):
     pack_iso: Path | None = None
     pack_basenames: set[str] = set()
     pack_bytes = 0
+    pack_signature = None
     if args.pack_with is not None:
         pack_iso = Path(args.pack_with).resolve()
+        if pack_iso.is_dir():
+            pack_signature = tree_signature(pack_iso)
         pack_basenames = _inspect_pack_iso(pack_iso, f"{args.name}-gen{generation}")
         # The ISO's own file size is the sizing input: it over-counts
         # the contents by the ISO metadata, making the first-slice
         # budget strictly conservative. The post-build hard fit check
         # against raw_capacity stays the real gate.
-        pack_bytes = pack_iso.stat().st_size
+        pack_bytes = (
+            mkisofs.estimate_size(_pack_graft_entries(pack_iso), "PACK", "bd-archive")
+            if pack_iso.is_dir()
+            else pack_iso.stat().st_size
+        )
         log.info(
             f"Packing with: {pack_iso.name} ({human_bytes(pack_bytes)}; "
             f"contains {', '.join(sorted(pack_basenames))})"
@@ -252,17 +304,17 @@ def cmd_create(args):
             log.error(f"No disc detected at {device}.")
             log.info("Insert a blank disc, or specify capacity manually with -b/--bytes <int>.")
             sys.exit(1)
-        log.info(f"Detected {human_bytes(raw_capacity)} writable, sizing ISOs accordingly")
+        log.info(f"Detected {human_bytes(raw_capacity)} writable, sizing discs accordingly")
 
-    # raw_capacity is the format-aware writable extent (post-OSA
-    # reservation). DISC_END_MARGIN reserves a tiny bit more to absorb
-    # ISO9660+UDF metadata growth that exceeds compute_slice_bytes's
-    # estimate; the ISO file size is then re-checked against the full
-    # raw_capacity below as the hard limit.
+    # Reserve room for filesystem growth beyond the slice estimate.
+    # The final mkisofs sector count (or actual ISO size) is checked
+    # against the full writable capacity as the hard limit.
     sizing_target = raw_capacity - DISC_END_MARGIN
 
     log.info("Scanning source...")
     scan = scan_source(source)
+    if args.min_last_disc_fill == 0:
+        scan.hardlinks.check()
 
     slice_bytes = compute_slice_bytes(sizing_target, scan.catalog_est, args.redundancy)
     if slice_bytes == 0:
@@ -283,20 +335,25 @@ def cmd_create(args):
         )
         if first_slice_bytes == 0:
             log.error(
-                f"--pack-with ISO ({human_bytes(pack_bytes)}) leaves no room for a "
+                f"--pack-with input ({human_bytes(pack_bytes)}) leaves no room for a "
                 f"first slice + catalog + par2 on a {human_bytes(raw_capacity)} disc."
             )
-            log.info("Burn the leftover ISO on its own instead, or use larger media.")
+            log.info("Burn the leftover disc on its own instead, or use larger media.")
             sys.exit(1)
+
+    # Space for each slice and its recovery data; --fill-recovery uses the
+    # same rule for every finished slice (archive.sizing.dar_recovery_bytes).
+    available = slice_available(sizing_target, scan.catalog_est)
+    first_available = slice_available(sizing_target - pack_bytes, scan.catalog_est)
 
     # Workdir must exist before --sample so the sample tempdir lives
     # in the user-chosen location (e.g. tmpfs). Default-pathed workdir
-    # also implies output_dir/images_dir creation here, since the
+    # also implies output_dir/disc_output_dir creation here, since the
     # default workdir lives inside output_dir.
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
-    images_dir = output_dir / "images"
-    images_dir.mkdir(parents=True, exist_ok=True)
+    disc_output_dir = output_dir / ("images" if args.iso else "discs")
+    disc_output_dir.mkdir(parents=True, exist_ok=True)
 
     workdir_is_default = args.workdir is None
     work_dir = Path(args.workdir) if args.workdir else output_dir / ".bd-archive-work"
@@ -332,6 +389,14 @@ def cmd_create(args):
     else:
         archive_est = int(scan.total_bytes * ratio)
 
+    def _last_slice(est: int) -> tuple[int, int]:
+        """(n_discs, last slice size) for a positive archive size."""
+        if est <= first_slice_bytes:
+            return 1, est
+        n = 1 + (est - first_slice_bytes + slice_bytes - 1) // slice_bytes
+        last_sl = est - first_slice_bytes - (n - 2) * slice_bytes
+        return n, last_sl or slice_bytes
+
     def _layout(est: int) -> tuple[int, int, int]:
         """(n_discs, last_disc_content, last_fill_pct) for a given archive size.
 
@@ -346,15 +411,9 @@ def cmd_create(args):
             # still take up a disc, but the data portion is empty.
             overhead = pack_bytes + scan.catalog_est + PAR2_AND_MISC_OVERHEAD
             return 1, overhead, overhead * 100 // sizing_target
-        if est <= first_slice_bytes:
-            n, last_sl = 1, est
-        else:
-            n = 1 + (est - first_slice_bytes + slice_bytes - 1) // slice_bytes
-            last_sl = est - first_slice_bytes - (n - 2) * slice_bytes
-            if last_sl == 0:
-                last_sl = slice_bytes
+        n, last_sl = _last_slice(est)
         last_content = (
-            last_sl + last_sl * args.redundancy // 100 + scan.catalog_est + PAR2_AND_MISC_OVERHEAD
+            last_sl + args.redundancy.bytes_of(last_sl) + scan.catalog_est + PAR2_AND_MISC_OVERHEAD
         )
         if n == 1:
             last_content += pack_bytes
@@ -440,12 +499,19 @@ def cmd_create(args):
                     )
                     sys.exit(1)
 
+    # Deferral changes which source names are included in this archive.
+    # Unchanged paths in incremental sources still belong to the archive tree;
+    # the mtime-based delta preview is not an exclusion list.
+    if args.min_last_disc_fill > 0:
+        scan.hardlinks.check({file.rel_path for file in deferred_files})
+
     last_disc_free = max(0, sizing_target - last_disc_content)
     last_disc_free_raw = int(last_disc_free / max(ratio, 0.001))
 
-    par2_est = slice_bytes * args.redundancy // 100
+    par2_est = args.redundancy.bytes_of(slice_bytes)
     cfg = ArchiveConfig(
         name=args.name,
+        description=args.description,
         disc_bytes=raw_capacity,
         redundancy=args.redundancy,
         compression=args.compression,
@@ -461,14 +527,23 @@ def cmd_create(args):
     log.step("Disc layout")
     log.info(f"Disc capacity:    {human_bytes(raw_capacity)} (writable)")
     log.info(f"Slice size:       {human_bytes(slice_bytes)}")
-    log.info(f"PAR2 redundancy:  {cfg.redundancy}% (~{human_bytes(par2_est)})")
+    if cfg.redundancy.disabled and not fill:
+        log.info("Redundancy:       none (SHA-512 checksums only)")
+    elif cfg.redundancy.percent:
+        log.info(
+            f"Redundancy:       {cfg.redundancy.label} of the data (fixed), "
+            f"~{human_bytes(par2_est)} per full disc"
+        )
+    else:
+        log.info(f"Redundancy:       {cfg.redundancy.label} per disc (fixed)")
+    log.info(f"Fill free space:  {'enabled (--fill-recovery)' if fill else 'disabled'}")
     log.info(f"Compression:      {cfg.comp_str} (ratio {ratio:.3f}, {ratio_source})")
     archive_kind = "delta vs base" if ref_catalog is not None else "full source"
     log.info(f"Estimated archive: {human_bytes(archive_est)} ({archive_kind})")
 
     if pack_iso is not None:
         log.step("Pack-with")
-        log.info(f"Leftover ISO:     {pack_iso}")
+        log.info(f"Leftover disc:    {pack_iso}")
         log.info(f"Leftover size:    {human_bytes(pack_bytes)}")
         log.info(f"Contains:         {', '.join(sorted(pack_basenames))}")
         log.info(f"First slice:      {human_bytes(first_slice_bytes)} (disc 1 shared)")
@@ -483,6 +558,20 @@ def cmd_create(args):
     log.info(f"Free on last:     {human_bytes(last_disc_free)} archive")
     if abs(ratio - 1.0) > 0.001:
         log.info(f"                  ~{human_bytes(last_disc_free_raw)} raw (at ratio {ratio:.3f})")
+    if fill and archive_est > 0:
+        # The same rule the -E hook applies to the finished last slice.
+        last_n, last_sl = _last_slice(archive_est)
+        last_recovery = dar_recovery_bytes(
+            last_sl, first_available if last_n == 1 else available, cfg.redundancy, True
+        )
+        last_fill = last_recovery - cfg.redundancy.bytes_of(last_sl)
+        if last_fill > 0:
+            log.info(f"Recovery (fill):  ~{human_bytes(last_fill)} on the last disc (estimate)")
+        else:
+            log.info(
+                f"Recovery (fill):  skipped on the last disc "
+                f"(below {FILL_MIN_PERMILLE / 10}% of its data, estimate)"
+            )
 
     if deferred_files:
         defer_bytes = sum(f.size for f in deferred_files)
@@ -512,7 +601,7 @@ def cmd_create(args):
             with contextlib.suppress(OSError):
                 work_dir.rmdir()
         with contextlib.suppress(OSError):
-            images_dir.rmdir()
+            disc_output_dir.rmdir()
         with contextlib.suppress(OSError):
             output_dir.rmdir()
         sys.exit(0)
@@ -531,9 +620,16 @@ def cmd_create(args):
     # workdir path containing quotes, '$' or backticks. %N is always
     # digits and safe to pass inline.
     log.step("Creating dar archive")
-    os.environ["BD_ARCHIVE_SLICE_DIR"] = str(tmp_dir)
-    os.environ["BD_ARCHIVE_SLICE_BASENAME"] = cfg.dar_name
-    par2_hook = f"{shlex.quote(sys.executable)} -m bd_archive._par2_helper %N {cfg.redundancy}"
+    par2_hook = None
+    if not cfg.redundancy.disabled or fill:
+        os.environ["BD_ARCHIVE_SLICE_DIR"] = str(tmp_dir)
+        os.environ["BD_ARCHIVE_SLICE_BASENAME"] = cfg.dar_name
+        os.environ["BD_ARCHIVE_SLICE_AVAILABLE"] = str(available)
+        os.environ["BD_ARCHIVE_FIRST_SLICE_AVAILABLE"] = str(first_available)
+        par2_hook = (
+            f"{shlex.quote(sys.executable)} -m bd_archive._par2_helper %N {cfg.redundancy.text}"
+            + (" fill" if fill else "")
+        )
     dar_archive.create(
         source,
         slice_bytes,
@@ -567,8 +663,9 @@ def cmd_create(args):
             f"per-disc fit check may fail"
         )
 
-    # ── Build per-disc ISOs (sequential, deletes raw files as we go) ────
-    log.step("Building disc images")
+    # Prepare discs sequentially; move generated payloads or build optional ISOs.
+    log.step("Building ISO images" if args.iso else "Preparing disc folders")
+    folders = []
 
     publisher = f"bd-archive v{__version__}"
 
@@ -580,19 +677,55 @@ def cmd_create(args):
         # par2 was already produced via the -E hook during dar create
         # (above). Verify the files are present — a missing file means
         # the helper silently failed on this slice.
-        par2_files = sorted(tmp_dir.glob(f"{slice_name}.*par2"))
-        if not par2_files:
+        base_recovery = cfg.redundancy.bytes_of(slice_size)
+        recovery_size = dar_recovery_bytes(
+            slice_size, first_available if i == 1 else available, cfg.redundancy, fill
+        )
+        if fill and recovery_size == base_recovery:
+            space = (first_available if i == 1 else available) - slice_size
+            log.info(
+                f"Disc {i}/{slice_count}: {fill_skipped_message(max(0, space - base_recovery))}"
+            )
+        par2_files = sorted(tmp_dir.glob(f"{slice_name}.*par2")) if recovery_size else []
+        if recovery_size and not par2_files:
             log.error(
                 f"par2 files missing for {slice_name} "
                 f"(_par2_helper likely failed during dar create)"
             )
             sys.exit(1)
 
-        # README, regenerated per disc with current disc_num/total
+        # One final README per disc, using completed slice and recovery information.
         readme_path = tmp_dir / "README.txt"
-        write_readme(readme_path, cfg, i, slice_count, slice_name)
+        checksum_files = [f"{slice_name}.sha512"]
+        if i == 1:
+            checksum_files.extend(f"{cat.name}.sha512" for cat in dar_archive.catalog_files)
+        write_readme(
+            readme_path,
+            name=cfg.name,
+            description=cfg.description,
+            archive_format="DAR",
+            details={
+                "GENERATION": f"{cfg.generation}"
+                f" ({'full' if cfg.generation == 1 else 'incremental'})",
+                "DISC": f"{i}/{slice_count}",
+                "COMPRESSION": cfg.comp_str,
+            },
+            checksum_files=checksum_files,
+            recovery={
+                "Format": "PAR2",
+                "Coverage": "DAR slice",
+                "Redundancy": _filled_redundancy(recovery_size, slice_size)
+                if recovery_size > base_recovery
+                else cfg.redundancy.label,
+                "Index": f"{slice_name}.par2",
+                "Volumes": f"{slice_name}.vol*.par2",
+            }
+            if recovery_size
+            else None,
+            software=software,
+        )
 
-        # Files to include in this disc's ISO
+        # Files to include on this disc
         slice_hash = Path(str(slice_file) + ".sha512")
         sources = [slice_file]
         if slice_hash.exists():
@@ -615,7 +748,6 @@ def cmd_create(args):
         # The per-archive README sits in there too — no top-level files.
         entries = [(f"{cfg.dar_name}/{p.name}", p) for p in sources]
 
-        # Build ISO directly from in-place files (no staging copies).
         # Label is "<truncated_name>_G<NN>_<NNNN>" — name budget derived
         # from the actual suffix so variants (e.g. the packed-disc "+"
         # marker) always fit the 32-byte ISO9660 limit.
@@ -624,42 +756,55 @@ def cmd_create(args):
             label_suffix += "+"  # marks a packed (shared, multi-archive) disc
         name_budget = ISO9660_VOLUME_LABEL_MAX - len(label_suffix)
         volume_label = f"{cfg.name[:name_budget]}{label_suffix}"
-        iso_path = images_dir / f"disc_{i:04d}.iso"
-        log.info(f"  building {iso_path.name}...")
-        if pack_iso is not None and i == 1:
-            # Combined disc: the leftover ISO's contents ride along,
-            # re-foldered if the source was legacy-flat. The mount only
-            # needs to live for the duration of the mkisofs run.
-            with _loop_mounted(pack_iso) as pack_mount:
-                mkisofs.build(
-                    iso_path, _pack_graft_entries(pack_mount) + entries, volume_label, publisher
-                )
-        else:
-            mkisofs.build(iso_path, entries, volume_label, publisher)
+        disc_path = disc_output_dir / (f"disc_{i:04d}.iso" if args.iso else f"disc_{i:04d}")
+        log.info(f"  preparing {disc_path.name}...")
+        with contextlib.ExitStack() as stack:
+            if pack_iso is not None and i == 1:
+                if pack_signature is not None and tree_signature(pack_iso) != pack_signature:
+                    raise ValueError("The --pack-with folder changed during creation")
+                pack_mount = stack.enter_context(_loop_mounted(pack_iso))
+                entries = _pack_graft_entries(pack_mount) + entries
+            if args.iso:
+                mkisofs.build(disc_path, entries, volume_label, publisher)
+                iso_size = disc_path.stat().st_size
+                if disc_write_bytes(iso_size) > raw_capacity:
+                    log.error(
+                        f"Disc {i} ISO requires {disc_write_bytes(iso_size)} bytes including "
+                        f"32-KiB write padding, exceeding writable capacity ({raw_capacity} bytes)"
+                    )
+                    disc_path.unlink()
+                    sys.exit(1)
+            else:
+                try:
+                    folder = prepare_folder(
+                        disc_path,
+                        entries,
+                        volume_label,
+                        publisher,
+                        raw_capacity,
+                        move_sources={slice_file, slice_hash, *par2_files},
+                    )
+                except ValueError as exc:
+                    log.error(str(exc))
+                    sys.exit(1)
+                folders.append(folder)
+                iso_size = folder.image_bytes
+            if i == 1 and pack_signature is not None and tree_signature(pack_iso) != pack_signature:
+                raise ValueError("The --pack-with folder changed during copying")
 
-        # Hard fit check — the ISO file IS what gets written to disc.
-        # raw_capacity is the format-aware writable extent.
-        iso_size = iso_path.stat().st_size
         pct = iso_size * 100 // raw_capacity
         log.ok(
-            f"  Disc {i}/{slice_count}: ISO {human_bytes(iso_size)} "
+            f"  Disc {i}/{slice_count}: {human_bytes(iso_size)} "
             f"({pct}% of {human_bytes(raw_capacity)})"
         )
-        if iso_size > raw_capacity:
-            log.error(
-                f"Disc {i} ISO ({human_bytes(iso_size)}) exceeds "
-                f"writable capacity ({human_bytes(raw_capacity)})"
-            )
-            iso_path.unlink()
-            sys.exit(1)
 
         # Cleanup this disc's intermediate files. Catalog + dar's
         # remaining files are dropped by the rmtree below.
-        slice_file.unlink()
+        slice_file.unlink(missing_ok=True)
         if slice_hash.exists():
             slice_hash.unlink()
         for pf in par2_files:
-            pf.unlink()
+            pf.unlink(missing_ok=True)
         readme_path.unlink(missing_ok=True)
 
     # Persist the isolated catalog alongside images/ for two reasons:
@@ -688,23 +833,30 @@ def cmd_create(args):
         with contextlib.suppress(OSError):
             work_dir.rmdir()
 
+    if not args.iso:
+        save_disc_set(disc_output_dir, folders)
+
     # ── Summary ─────────────────────────────────────────────────────────
     ratio = total_archive * 100 // max(scan.total_bytes, 1)
 
     if pack_iso is not None:
         log.warn(f"Packed: {pack_iso}")
         log.warn(
-            "  is superseded by images/disc_0001.iso — do NOT burn the original "
-            "ISO anymore; delete it once the combined disc is burned and verified."
+            f"  is superseded by {disc_output_dir.name}/disc_0001{'.iso' if args.iso else ''} "
+            "— do NOT burn the original "
+            "disc separately; retain it until the combined disc is burned and verified."
         )
 
     log.step("Summary")
     print(f"\n  Source:       {human_bytes(scan.total_bytes)}")
     print(f"  Archive:      {human_bytes(total_archive)} ({ratio}%)")
     print(f"  Discs:        {slice_count} x {human_bytes(raw_capacity)}")
-    print(f"  PAR2:         {cfg.redundancy}% per disc")
+    print(
+        f"  PAR2:         {cfg.redundancy.label} per disc"
+        + (", plus filled free space (--fill-recovery)" if fill else "")
+    )
     print(f"  Compression:  {cfg.comp_str}")
-    print(f"  Images:       {images_dir}")
+    log.info(f"Disc output:   {disc_output_dir}")
     print(f"  Catalog:      {output_dir}/{cfg.dar_name}-catalog.*.dar")
-    print(f"\n  Next step:    bd-archive burn -i {output_dir}")
-    print(f"  Cleanup:      rm -rf {output_dir}\n")
+    log.info(f"Next step: bd-archive burn -i {shlex.quote(str(output_dir))}")
+    log.info(f"The created files remain in {output_dir}.")

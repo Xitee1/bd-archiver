@@ -1,179 +1,392 @@
 # PYTHON_ARGCOMPLETE_OK
 import argparse
+import functools
+import re
 import subprocess
 import sys
+import textwrap
 
 import argcomplete
 
 from bd_archive import __version__
+from bd_archive.archive.plan import ORDERS, grouping
+from bd_archive.archive.share import parse_redundancy, parse_share
 from bd_archive.commands.burn import cmd_burn
 from bd_archive.commands.create import cmd_create
 from bd_archive.commands.extract import cmd_extract
 from bd_archive.commands.verify import cmd_verify
+from bd_archive.constants import MiB
+from bd_archive.tools.burn_timeout import DEFAULT_WRITE_TIMEOUT, MAX_WRITE_TIMEOUT, write_timeout
+from bd_archive.tools.growisofs import DEFAULT_RING_BUFFER, ring_buffer
 from bd_archive.ui.logger import Logger, log
+
+
+def _argtype(parse):
+    """Show a type function's ValueError message in argparse's error line.
+
+    argparse replaces a plain ValueError with a generic "invalid ... value"
+    message; only ArgumentTypeError text reaches the user.
+    """
+
+    @functools.wraps(parse)
+    def convert(value):
+        try:
+            return parse(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid value {value!r}: {exc}") from exc
+
+    return convert
+
+
+class _ListHelpFormatter(argparse.HelpFormatter):
+    """Keep explicit line breaks in help text; wrap each line with a hanging indent.
+
+    A line that starts with a term followed by two or more spaces wraps its
+    continuation lines under the text after the term. Help text without line
+    breaks is formatted exactly as by the default formatter.
+    """
+
+    def _split_lines(self, text, width):
+        if "\n" not in text:
+            return super()._split_lines(text, width)
+        lines = []
+        for line in text.splitlines():
+            term = re.match(r"\S+\s{2,}", line)
+            indent = " " * term.end() if term else ""
+            lines.extend(textwrap.wrap(line, width, subsequent_indent=indent) or [""])
+        return lines
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bd-archive",
-        description="Archive data to Blu-ray discs with dar + par2",
+        description="Build, burn and verify Blu-ray archives with PAR2 recovery. "
+        "Use raw for directly readable files or dar for multi-disc archives.",
     )
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = p.add_subparsers(dest="command", required=True, help="Available commands")
 
     # ── create ──────────────────────────────────────────────────────────
-    cr = sub.add_parser("create", help="Prepare archive + staging (no burning)")
-    cr.add_argument("-s", "--source", required=True, help="Source directory")
-    cr.add_argument("-n", "--name", required=True, help="Archive name")
-    cr.add_argument("-o", "--output", required=True, help="Output directory for ISO images")
-    cr.add_argument(
+    cr = sub.add_parser(
+        "create",
+        help="Prepare disc folders or ISO images without burning",
+        description="Scan a source directory, preview its size and prepare size-checked discs.",
+        add_help=False,
+        formatter_class=_ListHelpFormatter,
+    )
+    common = cr.add_argument_group("General Options")
+    common.add_argument("-h", "--help", action="help", help="Show help")
+    common.add_argument(
+        "-s",
+        "--source",
+        required=True,
+        help="Source directory, including subfolders. Raw mode archives whole units from it "
+        "on one disc; the rest stays for later runs.",
+    )
+    common.add_argument(
+        "-n",
+        "--name",
+        required=True,
+        help="Archive name: up to 27 characters, using A-Z, a-z, 0-9, ._+-. Raw mode uses it "
+        "as the volume label and as the name of the folder holding the files on the disc.",
+    )
+    common.add_argument(
+        "--description", default="", help="Optional archive description included in the README"
+    )
+    common.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Output directory; disc folders are saved under discs/",
+    )
+    common.add_argument(
+        "--iso", action="store_true", help="Write ISO images under images/ instead of disc folders"
+    )
+    common.add_argument(
+        "-m",
+        "--mode",
+        choices=["raw", "dar"],
+        default="raw",
+        help="Archive format (default: raw; see mode sections below)",
+    )
+    common.add_argument(
         "-w",
         "--workdir",
         default=None,
-        help="Workdir for transient build files "
-        "(default: <output>/.bd-archive-work/; specify a "
-        "tmpfs path here to keep scratch off disk)",
+        help="Temporary build files (default: <output>/.bd-archive-work/). "
+        "Use a tmpfs path for RAM storage.",
     )
-    cr.add_argument(
-        "-r", "--redundancy", type=int, default=5, help="PAR2 redundancy in %% (default: 5)"
+    common.add_argument(
+        "-r",
+        "--redundancy",
+        type=_argtype(parse_redundancy),
+        default=None,
+        metavar="PERCENT|SIZE|none",
+        help="PAR2 recovery data per disc: a percentage of the data (5) or a fixed size "
+        "(500M, 2G); 0 or none skips PAR2 (default: 5)",
     )
-    cr.add_argument(
+    common.add_argument(
+        "--fill-recovery",
+        action="store_true",
+        help="Also fill each disc's remaining free space with PAR2 recovery data; skipped "
+        "on a disc where it would add less than 0.5%% of its data. Combine with -r 0 to "
+        "use only the free space; not allowed with -r none.",
+    )
+    common.add_argument(
         "-D",
         "--device",
         default=None,
-        help="Optical drive for capacity detection (auto-detected if omitted)",
+        help="Drive for capacity detection, e.g. /dev/sr0 (default: auto-detect)",
     )
-    cr.add_argument(
+    common.add_argument(
         "-b",
         "--bytes",
         type=int,
         default=None,
-        help="Manual disc capacity in raw bytes (overrides detection)",
+        help="Override disc capacity in bytes; allows building without a drive",
     )
-    cr.add_argument(
+    common.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Start after the preview without asking. Raw mode then selects the most "
+        "ordered plan and never removes archived units from the source.",
+    )
+
+    raw_options = cr.add_argument_group(
+        "Mode: raw",
+        "Original files and PAR2 on one disc, without compression. Selects whole units for "
+        "one disc, builds it from links or verified copies, and finally offers to remove the "
+        "archived units from the source (default: no). The following options require -m raw.",
+    )
+    raw_options.add_argument(
+        "--group-by",
+        type=_argtype(grouping),
+        default=argparse.SUPPRESS,
+        metavar="depth:N|depth:inf",
+        help="What stays together on one disc (default: depth:1). A unit is never split "
+        "across discs; relative paths are preserved.\n"
+        "depth:1    each direct subfolder of the source is one unit; files directly in "
+        "the source are one unit each\n"
+        "depth:2    each folder two levels below the source is one unit; files above "
+        "that level are one unit each\n"
+        "depth:inf  unlimited depth: each single file is one unit; folders are not "
+        "kept together",
+    )
+    raw_options.add_argument(
+        "--order-by",
+        choices=ORDERS,
+        default=argparse.SUPPRESS,
+        metavar="name|mtime|content-date",
+        help="Order in which units fill the discs (default: name). Folders take the "
+        "size-weighted median date of their files: a file holding more than half of "
+        "the folder's bytes decides alone.\n"
+        "name          by relative path, sorted case-sensitively\n"
+        "mtime         by file modification time, oldest first\n"
+        "content-date  by recording/release date from file metadata, read with "
+        "ExifTool; files without one use their modification time",
+    )
+    raw_options.add_argument(
+        "--max-free",
+        type=_argtype(parse_share),
+        default=None,
+        metavar="PERCENT|SIZE",
+        help="Allow deferring the last units in fill order: maximum unused data budget on "
+        "every disc of a plan, e.g. 5 (percent), 500M (MB), 2G (GB). Omit to include "
+        "everything.",
+    )
+    raw_options.add_argument(
+        "--attach",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Add this file or folder to the disc root, e.g. an info file. It is never "
+        "removed from its location and must be outside the source. Repeatable.",
+    )
+    dar_options = cr.add_argument_group(
+        "Mode: dar",
+        "Compressed archives across one or more discs, restored with extract. "
+        "The following options require -m dar.",
+    )
+    dar_options.add_argument(
         "-c",
         "--compression",
-        default="zstd",
+        default=None,
         choices=["zstd", "lzma", "lz4", "gzip", "bzip2", "none"],
-        help="Compression algorithm (default: zstd)",
+        help="Compression algorithm (default: zstd). Use none for uncompressed archives.",
     )
-    cr.add_argument("-l", "--level", help="Compression level")
-    cr.add_argument(
+    dar_options.add_argument(
+        "-l",
+        "--level",
+        help="Integer level: zstd 1-22, other algorithms 1-9 (DAR default: 9). "
+        "Higher levels favor size over speed; e.g. -c zstd -l 3. Ignored with -c none.",
+    )
+    dar_options.add_argument(
         "--base",
         default=None,
-        help="Path to the isolated catalog of a previous generation "
-        "(e.g. <prev-output>/<name>-gen<N>-catalog.0001.dar). When set, "
-        "this run produces an incremental archive (Gen N+1) containing "
-        "only files new or changed since that catalog. Archive name "
-        "(-n) must match the predecessor — chain identity is the name.",
+        help="Previous *-catalog.0001.dar for an incremental backup of new/changed files. "
+        "Keep the same archive name (-n).",
     )
-    cr.add_argument(
+    dar_options.add_argument(
         "--pack-with",
         default=None,
-        metavar="ISO",
-        help="Pack the contents of an existing (UNBURNED) disc ISO onto "
-        "this archive's first disc, filling its unused space — e.g. the "
-        "partial last disc of a previous archive. The new archive's "
-        "first slice is sized to the remaining space. The given ISO is "
-        "superseded by the combined images/disc_0001.iso and must not "
-        "be burned separately afterwards.",
+        metavar="ISO_OR_DIR",
+        help="Pack a previous unburned ISO or disc folder into disc 1. "
+        "Do not burn the original separately afterwards.",
     )
-    cr.add_argument(
+    dar_options.add_argument(
         "--min-last-disc-fill",
         type=int,
         default=0,
         metavar="PERCENT",
-        help="Auto-defer newest files until the last disc of the set is "
-        "at least PERCENT full (0-100). With --base, defers only files "
-        "not already in the base catalog. Without --base (full archive), "
-        "defers any files — and they will NOT be archived until a future "
-        "incremental run picks them up. Default 0 = no deferral.",
+        help="Minimum last-disc fill, 0-100%% (default: 0/off). "
+        "Defer newest files; with --base, only files absent from that catalog. "
+        "Deferred files need a later archive.",
     )
-    ratio_group = cr.add_mutually_exclusive_group()
+    ratio_group = dar_options.add_mutually_exclusive_group()
     ratio_group.add_argument(
         "--ratio",
         type=float,
         default=None,
-        help="Manual compression ratio "
-        "(1.0 = none, 0.5 = 50%% reduction). "
-        "Used for the disc-count preview only. "
-        "Default: 1.0 if --sample also omitted",
+        help="Estimated output/input ratio for the disc-count preview only "
+        "(default: 1.0; 0.5 = half size). Alternative to --sample.",
     )
     ratio_group.add_argument(
         "--sample",
         default=None,
-        help="Run dar on this directory with -c/-l "
-        "and use the measured output/input ratio "
-        "for the disc-count preview",
-    )
-    cr.add_argument(
-        "-y", "--yes", action="store_true", help="Skip the pre-archive confirmation prompt"
+        help="Compress this sample directory using -c/-l to estimate disc count. "
+        "Alternative to --ratio.",
     )
 
     # ── burn ────────────────────────────────────────────────────────────
-    bu = sub.add_parser("burn", help="Burn staged discs (resumable)")
+    bu = sub.add_parser(
+        "burn",
+        help="Burn and verify prepared discs (resumable)",
+        description="Burn folders or images from create in order and verify each disc afterwards.",
+    )
     bu.add_argument(
         "-i",
         "--input",
         required=True,
-        help="Input directory from create step (contains images/disc_*.iso)",
+        help="Output directory from create, containing discs/ or images/disc_*.iso",
     )
     bu.add_argument(
         "-D",
         "--device",
         default=None,
-        help="Optical drive device (auto-detected if omitted)",
+        help="Burner device, e.g. /dev/sr0 (default: auto-detect)",
     )
     bu.add_argument(
         "-S",
         "--speed",
-        help="Burn speed as BD multiplier (e.g. 2, 4, 6); 1x = 4.5 MB/s "
-        "(default: drive/media maximum)",
+        help="BD speed multiplier, e.g. 4 for 4x (default: drive/media maximum)",
     )
-    bu.add_argument("--start", type=int, default=1, help="Start from disc N (default: 1)")
+    bu.add_argument(
+        "--write-timeout",
+        type=_argtype(write_timeout),
+        metavar="SECONDS",
+        default=DEFAULT_WRITE_TIMEOUT,
+        help=(
+            f"Minimum timeout per drive write command, 1–{MAX_WRITE_TIMEOUT} seconds "
+            f"(default: {DEFAULT_WRITE_TIMEOUT})"
+        ),
+    )
+    bu.add_argument(
+        "--buffer",
+        type=_argtype(ring_buffer),
+        metavar="SIZE",
+        default=DEFAULT_RING_BUFFER,
+        help=(
+            "Ring buffer between the source and the drive: MiB, or a size with an M/G "
+            "suffix, 1M–64G, rounded up to a power of two "
+            f"(default: {DEFAULT_RING_BUFFER // MiB}M). The slower or less reliable the "
+            "source storage, such as a NAS with hard disks, the higher it should be, "
+            "e.g. 1G: the buffer keeps the drive fed while reading the source pauses, "
+            "and a drive that runs dry can ruin the disc."
+        ),
+    )
+    bu.add_argument(
+        "--start", type=int, default=1, help="Resume at disc N, counting from 1 (default: 1)"
+    )
     bu.add_argument("--no-verify", action="store_true", help="Skip post-burn verification")
     bu.add_argument(
-        "--skip-fit-check", action="store_true", help="Skip pre-burn disc capacity check"
+        "--no-close-tray",
+        action="store_true",
+        help=(
+            "Do not close the burner's tray after burning, so the disc can be moved to "
+            "another drive for verification. The burned disc is detected by its volume "
+            "label in any drive"
+        ),
+    )
+    bu.add_argument(
+        "--skip-fit-check",
+        action="store_true",
+        help="Skip capacity checks, including too-small and oversized-media checks",
+    )
+    bu.add_argument(
+        "--accept-folder-changes",
+        action="store_true",
+        help=(
+            "Burn disc folders with their current contents, even if files were added, "
+            "changed or removed after creation. Added files are not covered by the disc's "
+            "checksums or recovery data. Each disc's contents must remain unchanged from "
+            "its insertion prompt until its burn finishes"
+        ),
     )
 
     # ── verify ──────────────────────────────────────────────────────────
-    sub.add_parser("verify", help="Check disc integrity").add_argument(
+    sub.add_parser(
+        "verify",
+        help="Check a disc, directory or ISO with PAR2 or SHA-512",
+        description="Check raw or DAR data without modifying it. "
+        "Uses SHA-512 checksums when PAR2 is absent. "
+        "Exit codes: 0 = OK, 1 = repairable, 2 = broken.",
+    ).add_argument(
         "target",
         nargs="?",
         default=None,
-        help="Mount point, directory, block device, or ISO file "
-        "(auto-detects an optical drive if omitted)",
+        help="Mounted disc/directory, device (e.g. /dev/sr0) or .iso file. "
+        "Omit to use the auto-detected drive.",
     )
 
     # ── extract ─────────────────────────────────────────────────────────
-    ex = sub.add_parser("extract", help="Restore archive from discs or ISO images")
-    ex.add_argument("-o", "--output", required=True, help="Output directory")
+    ex = sub.add_parser(
+        "extract",
+        help="Restore DAR archives from discs, folders or ISOs",
+        description="Restore all collected generations of a DAR archive, with PAR2 repair. "
+        "Copy raw-disc files directly; no extraction is needed. "
+        "Unrepaired corruption returns exit code 1.",
+    )
+    ex.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="Restore directory: empty or a previous restore of this chain",
+    )
     ex_source = ex.add_mutually_exclusive_group()
     ex_source.add_argument(
         "-D",
         "--device",
         default=None,
-        help="Optical drive device (auto-detected if omitted)",
+        help="Source drive, e.g. /dev/sr0 (default: auto-detect); alternative to --iso",
     )
     ex_source.add_argument(
         "-i",
+        "--input",
         "--iso",
+        dest="iso",
         nargs="+",
         default=None,
         metavar="PATH",
-        help="Restore from ISO images instead of physical discs. Takes ISO "
-        "files and/or directories; a directory expands to its sorted "
-        "disc_*.iso (also looking in <dir>/images/, i.e. a create run's "
-        "output dir works as-is). Images are read in the given order, "
-        "no prompting between them.",
+        help="Disc folders, ISO files or create output directories. "
+        "Reads discs in sorted order; alternative to --device (--iso is a legacy alias).",
     )
     ex.add_argument(
         "-w",
         "--workdir",
         default=None,
-        help="Workdir for staged slices (default: "
-        "<output>/.bd-archive-work/; specify a tmpfs "
-        "path here to keep scratch off disk)",
+        help="Temporary slice storage (default: <output>/.bd-archive-work/). "
+        "Use a tmpfs path to keep slices in RAM.",
     )
     ex.add_argument(
         "--catalog",
@@ -181,8 +394,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="FILE",
         help="Isolated catalog file(s) of the chain, e.g. the "
-        "<name>-gen<N>-catalog.0001.dar that create persists next to the "
-        "images. Only needed when restoring from a partial disc set "
+        "<name>-gen<N>-catalog.0001.dar that create persists in its "
+        "output directory. Only needed when restoring from a partial disc set "
         "whose disc 1 (which carries the catalog) is not among the "
         "supplied discs — with it, the files stored on the discs you do "
         "have can still be restored. One file per generation.",
@@ -235,4 +448,7 @@ def main():
         sys.exit(1)
     except PermissionError as e:
         log.error(f"Permission denied: {e}")
+        sys.exit(1)
+    except ValueError as e:
+        log.error(str(e))
         sys.exit(1)

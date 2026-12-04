@@ -1,18 +1,17 @@
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
 
-from bd_archive.shell.format import human_bytes
+from bd_archive.archive.share import Share
 
 
 @dataclass
 class ArchiveConfig:
     name: str
     disc_bytes: int
-    redundancy: int
+    redundancy: Share
     compression: str
     comp_level: str | None
     generation: int = 1
+    description: str = ""
 
     @property
     def comp_str(self) -> str:
@@ -29,21 +28,3 @@ class ArchiveConfig:
         identical across all generations of one chain.
         """
         return f"{self.name}-gen{self.generation}"
-
-
-def write_readme(
-    readme_path: Path, cfg: ArchiveConfig, disc_num: int, total_discs: int, slice_name: str
-):
-    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
-    readme_path.write_text(
-        f"BD-ARCHIVE | {cfg.name} | Gen {cfg.generation} | Disc {disc_num}/{total_discs}"
-        f" | {ts} | Capacity {human_bytes(cfg.disc_bytes)}"
-        f" | PAR2 {cfg.redundancy}% | {cfg.comp_str}\n\n"
-        f"RESTORE:  dar -x {cfg.dar_name} -R /target\n"
-        f"VERIFY:   sha512sum -c {slice_name}.sha512\n"
-        f"          par2 verify {slice_name}.par2\n"
-        f"REPAIR:   par2 repair {slice_name}.par2\n"
-        f"DEPENDS:  pacman -S dar par2cmdline  |  apt install dar par2\n"
-        f"\nCHAIN:    Name '{cfg.name}' identifies this archive chain.\n"
-        f"          Future incremental generations must use the same name.\n"
-    )
