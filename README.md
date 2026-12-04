@@ -18,7 +18,9 @@ folders are ordered by their size-weighted date median. `--attach` adds info
 files to every disc. For compressed backups,
 [DAR mode](https://github.com/Xitee1/bd-archiver/wiki/DAR-archives) supports
 compression and splits data across multiple discs, even within large files,
-with a dedicated restore command to put the files back together.
+with a dedicated restore command to put the files back together. An incomplete
+set of discs still restores the files stored on it, within the limits described
+in the [restoration guide](https://github.com/Xitee1/bd-archiver/wiki/Restoring).
 
 Archives are prepared as self-contained disc folders by default; add `--iso`
 to create ISO images instead. Exact filesystem sizing checks capacity without

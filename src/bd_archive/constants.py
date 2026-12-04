@@ -48,6 +48,14 @@ PAR2_RECOVERY_RE = re.compile(r"\.vol\d+\+\d+\.par2$")
 # overwrite — is refused.
 EXTRACT_MARKER_NAME = ".bd-archive-extract"
 
+# Reports extract writes into its output dir when a restore was not
+# clean: files present but unverifiable (bad CRC / unrepairable slice)
+# and files that could not be restored at all because the slice holding
+# them was not among the discs supplied. Both are extract's own output,
+# so a re-run into that dir must not treat them as foreign data.
+CORRUPTED_FILES_NAME = "corrupted-files.txt"
+MISSING_FILES_NAME = "missing-files.txt"
+
 # Raw discs v1 and v3 keep checksums and recovery files in this hidden folder.
 # v1 (legacy): payload at the root. v3: the payload folder, attachments and
 # README.txt at the root; the v3 marker excludes that README from the payload.
