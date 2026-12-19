@@ -265,6 +265,19 @@ SIGINT handling: children share the parent's process group, so a tty Ctrl+C reac
 - Tool wrappers in `tools/` should be thin: build the argv, call `run()`, parse minimally. Domain decisions belong in `archive/` or `commands/`.
 - `cli.py` registers `argcomplete.autocomplete(parser)`; the `# PYTHON_ARGCOMPLETE_OK` marker on line 1 is required for the global-completion hook. README documents the user-side setup.
 
+## Disc capacity changes and burn tests
+
+- When changing the capacity calculation, check the reported writable size critically instead of
+  trusting it, and consider how the burn options affect the usable space (see "Slice sizing").
+- `DISC_END_MARGIN` (1 MiB) covers extra space needed while creating the disc contents. The
+  finished ISO may use it: the final check compares the actual space needed, including rounding
+  up to 32-KiB write blocks, with the full writable capacity. Do not subtract a second margin there.
+- Before merging a change to the capacity calculation, also test it with a real, suitable test disc.
+- Before any test that writes to a disc, check on the inserted disc itself that it is rewritable.
+  Use BD-RE for Blu-ray burn tests. If the disc is a BD-R or it is unclear whether it is
+  rewritable, stop before writing and ask for a suitable test disc. This applies to tests only;
+  regular archive burns on BD-R remain possible. This rule does not allow overwriting or erasing data.
+
 ## Working on this project
 
 Always use the project-local venv at `.venv/` for any Python invocation — `python`, `pip`, `ruff`, `bd-archive`, etc. Activate it (`source .venv/bin/activate`) or call the binary directly (`.venv/bin/python`, `.venv/bin/ruff`, `.venv/bin/bd-archive`). Never run `pip install` or `python3` against the system interpreter. If `.venv/` does not exist, create it per the "Running" section above before doing anything else.
