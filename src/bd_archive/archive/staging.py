@@ -12,6 +12,7 @@ from bd_archive.archive.plan import Unit
 from bd_archive.archive.raw import RawEntry, scan_raw_source
 from bd_archive.shell.format import human_bytes
 from bd_archive.tools import reflink
+from bd_archive.ui.logger import log
 from bd_archive.ui.progress import Progress
 
 # Hardlinks are impossible across filesystems and on some filesystems or
@@ -117,6 +118,14 @@ def stage(items: list[StageItem], root: Path) -> tuple[dict[str, str], dict[str,
     """
     digests: dict[str, str] = {}
     totals = {"reflinked": 0, "hardlinked": 0, "copied": 0}
+    reported = set()
+
+    def report(method: str, item: StageItem) -> None:
+        """Name the method before the first long copy, so the run can be cancelled early."""
+        if item.link and item.entry.size and method not in reported:
+            reported.add(method)
+            log.info(f"Transfer method: {method}")
+
     ordered = sorted(items, key=lambda item: item.target)
     for item in ordered:
         target = root / item.target
@@ -129,10 +138,13 @@ def stage(items: list[StageItem], root: Path) -> tuple[dict[str, str], dict[str,
         if reflink.try_clone(item.source, target):
             if not entry_matches(item.source, item.entry):
                 raise ValueError(f"Source changed: {item.source}; run create again")
+            report("reflink", item)
             totals["reflinked"] += item.entry.size
         elif item.link and _hardlink(item.source, target):
+            report("hardlink", item)
             totals["hardlinked"] += item.entry.size
         else:
+            report("verified copy", item)
             digests[item.target] = copy_verified(item.source, target, item.entry)
             totals["copied"] += item.entry.size
     # Directory metadata last: creating children changes a directory's mtime.

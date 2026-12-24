@@ -213,7 +213,7 @@ class BurnVerifyTests(unittest.TestCase):
             patch("bd_archive.commands.burn.verify_disc", return_value=burn.VerifyResult.OK),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            burn._burn_one_disc(args, self.root, self.iso, 1, 1, burner, 100)
+            burn._burn_one_disc(args, self.root, self.iso, LABEL, 1, 1, burner, 100)
         return wait, burner, other, disc_io
 
     def test_disc_in_the_burner_is_verified_and_ejected_there(self):
@@ -241,9 +241,7 @@ class BurnOptionTests(unittest.TestCase):
 
     def test_no_close_tray_requires_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
-            images = Path(tmp) / "images"
-            images.mkdir()
-            (images / "disc_0001.iso").write_bytes(b"x")
+            (Path(tmp) / "disc_0001.iso").write_bytes(b"x")
             args = build_parser().parse_args(["burn", "-i", tmp, "--no-verify", "--no-close-tray"])
             with (
                 patch("bd_archive.commands.burn.check_deps"),

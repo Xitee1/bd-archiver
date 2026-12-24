@@ -12,15 +12,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bd_archive.archive.disc_folder import (
     MANIFEST,
-    SINGLE_DISC,
-    check_output_available,
     load_disc_set,
     prepare_folder,
+    project_dir,
     save_disc_set,
 )
 from bd_archive.cli import build_parser
@@ -37,7 +37,7 @@ class DiscFolderTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.payload = self.root / "payload"
         self.payload.write_bytes(b"archive data")
-        self.discs = self.root / "output/discs"
+        self.discs = self.root / "output/discs_2026-12-24_1530"
 
     def prepare(self, **kwargs):
         with patch("bd_archive.tools.mkisofs.estimate_size", return_value=100):
@@ -55,54 +55,111 @@ class DiscFolderTests(unittest.TestCase):
         self.assertFalse(build_parser().parse_args(args).iso)
         self.assertTrue(build_parser().parse_args([*args, "--iso"]).iso)
 
-    def test_single_raw_disc_sits_directly_in_the_output_and_burn_finds_it(self):
-        output = self.root / "raw-output"
+    def test_runs_get_dated_project_folders_that_never_mix(self):
+        output = self.root / "output"
+        project = project_dir(output)
+        self.assertRegex(project.name, r"^discs_\d{4}-\d\d-\d\d_\d{4}$")
+        with patch("bd_archive.archive.disc_folder.datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 24, 15, 30)
+            self.assertEqual(project_dir(output), self.discs)
+            self.discs.mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                project_dir(output)
+
+    def test_sets_are_numbered_from_one_and_can_grow(self):
+        first = self.prepare()
+        save_disc_set(self.discs, [first], 32768)
         with patch("bd_archive.tools.mkisofs.estimate_size", return_value=100):
-            folder = prepare_folder(
-                output / SINGLE_DISC,
-                [("Media/file", self.payload)],
-                "Media",
-                "bd-archive test",
-                32768,
-            )
-            save_disc_set(output, [folder])
-        self.assertEqual({p.name for p in output.iterdir()}, {"disc", "manifest.json"})
-        loaded = load_disc_set(output)
-        self.assertEqual([f.root for f in loaded], [output / "disc"])
-        for leftover in ("disc", "manifest.json"):
-            with self.subTest(leftover=leftover), self.assertRaisesRegex(ValueError, "already"):
-                check_output_available(output)
-            target = output / leftover
-            shutil.rmtree(target) if target.is_dir() else target.unlink()
-        check_output_available(output)
-        # Several discs always use numbered folders.
-        with patch("bd_archive.tools.mkisofs.estimate_size", return_value=100):
-            first = prepare_folder(
-                self.discs / SINGLE_DISC, [("A/file", self.payload)], "A", "test", 32768
-            )
             second = prepare_folder(
                 self.discs / "disc_0002", [("A/file", self.payload)], "A", "test", 32768
             )
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            load_disc_set(self.discs)
+        save_disc_set(self.discs, [first, second], 32768, saved=1)
+        loaded = load_disc_set(self.discs)
+        self.assertEqual([f.root.name for f in loaded.discs], ["disc_0001", "disc_0002"])
+        self.assertEqual((loaded.capacity, loaded.iso), (32768, False))
+        self.assertEqual(list(self.discs.glob("*.tmp")), [])
         with self.assertRaisesRegex(ValueError, "numbered"):
-            save_disc_set(self.discs, [first, second])
+            save_disc_set(self.discs, [second], 32768)
 
-    def test_burn_finds_a_single_raw_disc_in_the_output(self):
-        output = self.root / "raw-output"
-        with patch("bd_archive.tools.mkisofs.estimate_size", return_value=100):
-            folder = prepare_folder(
-                output / SINGLE_DISC, [("Media/file", self.payload)], "Media", "test", 32768
-            )
-            save_disc_set(output, [folder])
-        args = argparse.Namespace(
-            input=str(output), start=1, device=None, no_verify=False, no_close_tray=False
+    def test_iso_sets_load_with_and_without_manifest(self):
+        self.discs.mkdir(parents=True)
+        images = [self.discs / f"disc_{i:04d}.iso" for i in (1, 2)]
+        for image in images:
+            image.write_bytes(b"image")
+        loaded = load_disc_set(self.discs)
+        self.assertEqual((loaded.discs, loaded.capacity, loaded.iso), (images, None, True))
+        save_disc_set(self.discs, images, 32768)
+        self.assertEqual(load_disc_set(self.discs).capacity, 32768)
+        (self.discs / "disc_0003").mkdir()
+        with self.assertRaisesRegex(ValueError, "Both disc folders and ISO images"):
+            load_disc_set(self.discs)
+        (self.discs / "disc_0003").rmdir()
+        images[0].unlink()
+        with self.assertRaisesRegex(ValueError, "missing disc_0001.iso"):
+            load_disc_set(self.discs)
+
+    def burn(self, *options):
+        """Run burn up to each disc; return the (label, disc number, planned size) calls."""
+        args = build_parser().parse_args(
+            ["burn", "-i", str(self.discs), "-D", "/dev/test", *options]
         )
+        output = io.StringIO()
         with (
             patch("bd_archive.commands.burn.check_deps"),
-            patch("bd_archive.commands.burn.resolve_device", side_effect=RuntimeError("found")),
-            contextlib.redirect_stdout(io.StringIO()),
-            self.assertRaisesRegex(RuntimeError, "found"),
+            patch("bd_archive.commands.burn.resolve_device", return_value="/dev/test"),
+            patch("bd_archive.commands.burn.udev.is_available", return_value=True),
+            patch("bd_archive.commands.burn._burn_one_disc") as burn_one,
+            patch("bd_archive.tools.mkisofs.estimate_size", return_value=100),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
         ):
-            cmd_burn(args)
+            try:
+                cmd_burn(args)
+            except SystemExit as exc:
+                self.assertEqual(exc.code, 1)
+        calls = [(c.args[3], c.args[4], c.args[7]) for c in burn_one.call_args_list]
+        return calls, output.getvalue()
+
+    def test_burn_label_applies_to_one_run_and_counts_from_disc_one(self):
+        discs = [self.prepare()]
+        with patch("bd_archive.tools.mkisofs.estimate_size", return_value=100):
+            for number in (2, 3):
+                discs.append(
+                    prepare_folder(
+                        self.discs / f"disc_{number:04d}",
+                        [("A/file", self.payload)],
+                        f"BD_{number}",
+                        "test",
+                        32768,
+                    )
+                )
+        save_disc_set(self.discs, discs, 2_000_000)
+        manifest = (self.discs / MANIFEST).read_bytes()
+        calls, messages = self.burn("--start", "2")
+        self.assertEqual(calls, [("BD_2", 2, 2_000_000), ("BD_3", 3, 2_000_000)])
+        self.assertIn(f"Resume: bd-archive burn -i {self.discs} --start 3\n", messages)
+        calls, messages = self.burn("--start", "2", "--label", "Copy_{07}")
+        self.assertEqual([call[0] for call in calls], ["Copy_08", "Copy_09"])
+        self.assertIn("Copy_07 to Copy_09", messages)
+        self.assertIn(f"-i {self.discs} --start 3 --label 'Copy_{{07}}'", messages)
+        self.assertEqual((self.discs / MANIFEST).read_bytes(), manifest)
+
+    def test_burn_label_is_rejected_for_images(self):
+        self.discs.mkdir(parents=True)
+        (self.discs / "disc_0001.iso").write_bytes(b"image")
+        calls, messages = self.burn("--label", "Copy")
+        self.assertEqual(calls, [])
+        self.assertIn("--label cannot change ISO images", messages)
+        self.assertEqual(self.burn()[0], [("disc_0001.iso", 1, 32768)])
+
+    def test_burn_needs_the_folder_of_one_run(self):
+        save_disc_set(self.discs, [self.prepare()], 32768)
+        self.discs = self.discs.parent
+        calls, messages = self.burn()
+        self.assertEqual(calls, [])
+        self.assertIn("use the discs_... folder", messages)
 
     def test_generated_dar_files_are_moved_without_rewriting(self):
         inode = self.payload.stat().st_ino
@@ -133,18 +190,16 @@ class DiscFolderTests(unittest.TestCase):
 
     def test_manifest_is_off_disc_and_relocatable(self):
         folder = self.prepare()
-        save_disc_set(self.discs, [folder])
+        save_disc_set(self.discs, [folder], 32768)
         moved = self.root / "moved"
         self.discs.parent.rename(moved)
-        loaded = load_disc_set(moved / "discs")[0]
+        loaded = load_disc_set(moved / self.discs.name).discs[0]
         loaded.check_unchanged()
-        self.assertEqual(loaded.entries, [("", moved / "discs/disc_0001")])
+        self.assertEqual(loaded.entries, [("", moved / self.discs.name / "disc_0001")])
         self.assertFalse((loaded.root / MANIFEST).exists())
 
-    def test_stale_and_incomplete_sets_are_rejected(self):
+    def test_incomplete_sets_are_rejected(self):
         self.prepare()
-        with self.assertRaisesRegex(ValueError, "already contains"):
-            check_output_available(self.discs.parent)
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             load_disc_set(self.discs)
 
@@ -177,7 +232,7 @@ class DiscFolderTests(unittest.TestCase):
 
     def test_manifest_rejects_paths_and_missing_or_extra_discs(self):
         folder = self.prepare()
-        save_disc_set(self.discs, [folder])
+        save_disc_set(self.discs, [folder], 32768)
         manifest = self.discs / MANIFEST
         original = manifest.read_text()
         data = json.loads(original)
@@ -193,6 +248,7 @@ class DiscFolderTests(unittest.TestCase):
     def test_burn_uses_folder_after_remeasurement_and_preserves_fit_gate(self):
         folder = self.prepare()
         args = argparse.Namespace(
+            label=None,
             skip_fit_check=False,
             no_verify=True,
             accept_folder_changes=False,
@@ -210,17 +266,18 @@ class DiscFolderTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 if burns:
-                    _burn_one_disc(args, self.discs.parent, folder, 1, 1, drive, 100)
+                    _burn_one_disc(args, self.discs, folder, "Test", 1, 1, drive, 100)
                     drive.burn_folder.assert_called_once()
                     drive.burn.assert_not_called()
                 else:
                     with self.assertRaises((SystemExit, ValueError)):
-                        _burn_one_disc(args, self.discs.parent, folder, 1, 1, drive, 100)
+                        _burn_one_disc(args, self.discs, folder, "Test", 1, 1, drive, 100)
                     drive.burn_folder.assert_not_called()
 
     def test_change_during_insertion_prompt_prevents_burn_even_with_skip_fit(self):
         folder = self.prepare()
         args = argparse.Namespace(
+            label=None,
             skip_fit_check=True,
             no_verify=True,
             accept_folder_changes=False,
@@ -237,7 +294,7 @@ class DiscFolderTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaisesRegex(ValueError, "changed"),
         ):
-            _burn_one_disc(args, self.discs.parent, folder, 1, 1, drive, 100)
+            _burn_one_disc(args, self.discs, folder, "Test", 1, 1, drive, 100)
         drive.burn_folder.assert_not_called()
 
     def test_accepted_changes_become_the_reference_for_the_burn(self):
@@ -272,7 +329,7 @@ class DiscFolderTests(unittest.TestCase):
             patch("bd_archive.tools.mkisofs.estimate_size", return_value=100),
             contextlib.redirect_stdout(output),
         ):
-            _burn_one_disc(self.burn_args(), self.discs.parent, folder, 1, 1, drive, 100)
+            _burn_one_disc(self.burn_args(), self.discs, folder, "Test", 1, 1, drive, 100)
         drive.burn_folder.assert_called_once()
         self.assertIn("Disc folder changed since the burn started", output.getvalue())
         self.assertIn("burning its current contents", output.getvalue())
@@ -287,15 +344,15 @@ class DiscFolderTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
             self.assertRaisesRegex(ValueError, "changed during the burn"),
         ):
-            _burn_one_disc(self.burn_args(), self.discs.parent, folder, 1, 1, drive, 100)
+            _burn_one_disc(self.burn_args(), self.discs, folder, "Test", 1, 1, drive, 100)
 
     def test_burn_accepts_folders_changed_after_creation_only_with_the_option(self):
-        save_disc_set(self.discs, [self.prepare()])
+        save_disc_set(self.discs, [self.prepare()], 32768)
         (self.discs / "disc_0001/added").write_bytes(b"deliberate")
         parser = build_parser()
         self.assertFalse(parser.parse_args(["burn", "-i", "out"]).accept_folder_changes)
         for accept in (False, True):
-            args = parser.parse_args(["burn", "-i", str(self.discs.parent), "-D", "/dev/test"])
+            args = parser.parse_args(["burn", "-i", str(self.discs), "-D", "/dev/test"])
             args.accept_folder_changes = accept
             output = io.StringIO()
             with (
@@ -321,7 +378,7 @@ class DiscFolderTests(unittest.TestCase):
 
     def test_incomplete_set_does_not_touch_drive(self):
         self.prepare()
-        args = argparse.Namespace(input=str(self.discs.parent))
+        args = argparse.Namespace(input=str(self.discs))
         with (
             patch("bd_archive.commands.burn.check_deps"),
             patch("bd_archive.commands.burn.resolve_device") as resolve,
@@ -398,7 +455,8 @@ class DiscFolderIntegrationTests(unittest.TestCase):
         )
         self.assertFalse(list(output.rglob("*.iso")))
         self.assertFalse((output / ".bd-archive-work").exists())
-        return load_disc_set(output if mode == "raw" else output / "discs")
+        (project,) = output.glob("discs_*")
+        return load_disc_set(project).discs
 
     def test_raw_and_multidisc_dar_sizes_match_actual_iso_and_restore(self):
         for mode in ("raw", "dar"):
@@ -421,7 +479,7 @@ class DiscFolderIntegrationTests(unittest.TestCase):
                     self.assertLessEqual(iso.stat().st_size, 10_000_000)
                 if mode == "dar":
                     restored = self.root / "restored"
-                    self.cli("extract", "--input", output, "-o", restored)
+                    self.cli("extract", "--input", folders[0].root.parent, "-o", restored)
                 else:
                     restored = folders[0].root / "Test"
                 self.assertEqual(
@@ -450,7 +508,7 @@ class DiscFolderIntegrationTests(unittest.TestCase):
                     self.assertLessEqual(folder.image_bytes, 10_000_000)
                     self.cli("verify", folder.root)
                 restored = self.root / f"restored-fill-{minimum}"
-                self.cli("extract", "--input", output, "-o", restored)
+                self.cli("extract", "--input", folders[0].root.parent, "-o", restored)
                 self.assertEqual(
                     (restored / "payload").read_bytes(), (self.source / "payload").read_bytes()
                 )

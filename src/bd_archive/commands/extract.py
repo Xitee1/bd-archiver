@@ -217,12 +217,11 @@ class _IsoSource:
 def _resolve_iso_paths(raw_paths: list[str]) -> list[Path]:
     """Expand local input arguments into an ordered list of folders/images.
 
-    A directory expands to its `disc_*.iso` in lexical (= numerical,
-    they are zero-padded) order, also looking in `<dir>/images/` so
-    pointing at a create run's output dir just works. Files are taken
-    as given. Duplicates are dropped so an accidental
-    `--iso out/images out/images/disc_0001.iso` doesn't process an
-    image twice.
+    A create run's `discs_...` folder expands to its disc folders or
+    `disc_*.iso` in lexical (= numerical, they are zero-padded) order.
+    Files are taken as given. Duplicates are dropped so an accidental
+    `-i discs_... discs_.../disc_0001.iso` doesn't process an image
+    twice.
     """
     resolved: list[Path] = []
     seen: set[Path] = set()
@@ -232,16 +231,17 @@ def _resolve_iso_paths(raw_paths: list[str]) -> list[Path]:
             if find_disc_archives(p):
                 found = [p]
             else:
-                folders = sorted(d for d in p.glob("disc_*") if d.is_dir()) or sorted(
-                    d for d in (p / "discs").glob("disc_*") if d.is_dir()
-                )
-                images = sorted(p.glob("disc_*.iso")) or sorted((p / "images").glob("disc_*.iso"))
+                folders = sorted(d for d in p.glob("disc_*") if d.is_dir())
+                images = sorted(p.glob("disc_*.iso"))
                 if folders and images:
                     log.error(f"Both disc folders and images found in {p}; select one set")
                     sys.exit(1)
                 found = folders or images
             if not found:
-                log.error(f"No DAR disc folders or disc_*.iso found in {p}")
+                log.error(
+                    f"No DAR disc folders or disc_*.iso found in {p}; "
+                    "use the discs_... folder that create reported"
+                )
                 sys.exit(1)
         elif p.is_file():
             found = [p]

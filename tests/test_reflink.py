@@ -200,7 +200,7 @@ class ReflinkFilesystemTests(unittest.TestCase):
         )
         self.assertIn("reflinked 1.0 MiB; hardlinked 0 B; copied 0 B", messages)
         (source / "payload").write_bytes(b"changed original")
-        disc = output / "disc"
+        disc = next(output.glob("discs_*")) / "disc_0001"
         self.cli("verify", disc)
         self.assertEqual((disc / "Test" / "payload").read_bytes(), b"A" * (1024 * 1024))
         self.assertTrue((disc / "Test" / "empty directory").is_dir())
@@ -232,7 +232,7 @@ class ReflinkFilesystemTests(unittest.TestCase):
             "-y",
         ]
         self.cli(*options, "-o", first)
-        old_disc = first / "discs/disc_0001"
+        old_disc = next(first.glob("discs_*")) / "disc_0001"
         old_slice = old_disc / "Test-gen1/Test-gen1.0001.dar"
         original = old_slice.read_bytes()
         (source / "new file").write_bytes(b"new generation")
@@ -247,7 +247,7 @@ class ReflinkFilesystemTests(unittest.TestCase):
             old_disc,
         )
         self.assertIn("reflinked 1.0 MiB; copied 0 B", messages)
-        packed_disc = second / "discs/disc_0001"
+        packed_disc = next(second.glob("discs_*")) / "disc_0001"
         packed_slice = packed_disc / "Test-gen1/Test-gen1.0001.dar"
         self.assertNotEqual(old_slice.stat().st_ino, packed_slice.stat().st_ino)
         old_slice.write_bytes(b"original changed after packing")

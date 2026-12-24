@@ -299,7 +299,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             patch("bd_archive.commands.burn.wait_for_burned_disc", return_value="/dev/mock"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            _burn_one_disc(args, self.root, iso, 1, 1, drive, iso.stat().st_size)
+            _burn_one_disc(args, self.root, iso, "disc", 1, 1, drive, iso.stat().st_size)
         drive.burn.assert_called_once_with(
             iso, None, write_timeout=DEFAULT_WRITE_TIMEOUT, ring_buffer=DEFAULT_RING_BUFFER
         )
