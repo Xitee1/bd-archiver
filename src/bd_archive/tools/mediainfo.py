@@ -1,4 +1,5 @@
 import re
+import shlex
 
 from bd_archive.shell.runner import run
 
@@ -23,6 +24,7 @@ def detect_disc_capacity(device: str) -> int | None:
     in that case capacity would have to come from the MMC-6 32h
     format-type descriptor in `READ FORMAT CAPACITIES` instead.
 
+    Raises ValueError with a formatting hint for an unformatted BD-RE.
     Returns None if no disc, command fails, or output unparseable.
     """
     try:
@@ -38,4 +40,13 @@ def detect_disc_capacity(device: str) -> int | None:
     track_bytes = int(track_match.group(1)) * 2048 if track_match else 0
 
     capacity = free_bytes if free_bytes > 0 else track_bytes
-    return capacity if capacity > 0 else None
+    if capacity > 0:
+        return capacity
+
+    # Blank BD-Rs also report "unformatted", even in drives named "BD-RE".
+    bd_re = re.search(r"^\s*Mounted Media:\s+43h,\s+BD-RE\b", r.stdout, re.MULTILINE)
+    if bd_re and re.search(r"^\s*unformatted:", r.stdout, re.MULTILINE):
+        raise ValueError(
+            f"This BD-RE is unformatted. Format it once with dvd+rw-format {shlex.quote(device)}"
+        )
+    return None
