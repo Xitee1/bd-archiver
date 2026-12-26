@@ -382,7 +382,7 @@ class DamagedDiscTests(TemporaryTests):
 ── Copy raw disc 1 ──
 
 [INFO]  Copying & Checking 4 files (1.1 MiB)
-[WARN]  <output>/Media/Films/big.bin - unreadable (Input/output error)
+[WARN]  Media/Films/big.bin - unreadable (Input/output error)
 Copying & Checking: 100.0%  |  <rate>
 [WARN]  4 files checked: 3 ok, 1 damaged
 
@@ -400,7 +400,7 @@ Not enough recovery blocks available, need 6 but only 5 are available.
 
 ── Result ──
 
-[ ERR]  Still damaged: <output>/Media/Films/big.bin
+[ ERR]  Still damaged: Media/Films/big.bin
 [ ERR]  Copied with damaged files to <output>
 """,
         )
@@ -451,8 +451,8 @@ Copying & Checking: 100.0%  |  <rate>
 ── Copy raw disc 1 ──
 
 [INFO]  Copying & Checking 3 files (976.6 KiB)
-[WARN]  <output>/Media/other [1].bin - missing
-[WARN]  <output>/Media/Films/big.bin - unreadable (Input/output error)
+[WARN]  Media/other [1].bin - missing
+[WARN]  Media/Films/big.bin - unreadable (Input/output error)
 Copying & Checking: 100.0%  |  <rate>
 [WARN]  4 files checked: 2 ok, 2 damaged
 
@@ -485,8 +485,8 @@ Need 4 out of 4 recovery blocks to repair the damaged data blocks.
 ── Repair ──
 
 [INFO]  Repairing 2 files with 4 recovery blocks:
-        <output>/Media/Films/big.bin (1 of 10 blocks damaged)
-        <output>/Media/other [1].bin (3 of 3 blocks damaged)
+        Media/Films/big.bin (1 of 10 blocks damaged)
+        Media/other [1].bin (3 of 3 blocks damaged)
 Computing Reed Solomon matrix.
 Constructing: done.
 Solving: done.
@@ -527,10 +527,10 @@ Repair complete.
             )
         self.assertFalse(success)
         self.assertEqual(
-            output.replace(str(self.output), "<output>"),
+            output,
             "Scanning: 2.0%\n"
             "Something new\n"
-            "[WARN]  <output>/other - damaged. Found 1 of 2 data blocks\n"
+            "[WARN]  other - damaged. Found 1 of 2 data blocks\n"
             "[ ERR]  par2 failed (exit 5), its complete output:\n"
             "Scanning: 2.0%\n"
             "Repair is required.\n"

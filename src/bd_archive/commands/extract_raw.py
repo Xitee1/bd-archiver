@@ -30,7 +30,7 @@ def extract_raw(disc: RawDisc, output: Path, number: int = 1) -> bool:
     output or the free space is too small.
     """
     log.section(f"Copy raw disc {number}")
-    output = Path(os.path.abspath(output))  # all messages name full paths
+    output = Path(os.path.abspath(output))  # the result names the full path
     folders: dict[str, Path] = {}
     files: dict[str, Path] = {}
     size = 0
@@ -67,8 +67,8 @@ def extract_raw(disc: RawDisc, output: Path, number: int = 1) -> bool:
     for name in created:
         (output / name).mkdir(parents=True)
     for name in sorted(damaged):
-        log.warn(f"{output / name} - missing")
-    damaged |= _copy(files, output, digests, size, "Copying & Checking", output)
+        log.warn(f"{name} - missing")
+    damaged |= _copy(files, output, digests, size, "Copying & Checking")
     unchecked = files.keys() - digests.keys() - damaged
     if digests:
         checked = len(files.keys() | damaged) - len(unchecked)
@@ -92,7 +92,7 @@ def extract_raw(disc: RawDisc, output: Path, number: int = 1) -> bool:
         log.ok(f"{count_text(len(repaired), 'file')} repaired")
     if damaged:
         for name in sorted(damaged):
-            _error(f"Still damaged: {output / name}")
+            _error(f"Still damaged: {name}")
         _error(f"Copied with damaged files to {output}")
         return False
     log.ok(f"{count_text(len(files), 'file')} copied")
@@ -132,17 +132,9 @@ def _copy_mtime(source: Path, target: Path) -> None:
 
 
 def _copy(
-    files: dict[str, Path],
-    output: Path,
-    digests: dict[str, str],
-    size: int,
-    action: str,
-    shown: Path,
+    files: dict[str, Path], output: Path, digests: dict[str, str], size: int, action: str
 ) -> set[str]:
-    """Copy all files, with zeros for unreadable data; return those not proven intact.
-
-    Messages name the files below ``shown``.
-    """
+    """Copy all files, with zeros for unreadable data; return those not proven intact."""
     damaged = set()
     done = 0
     with FileScanProgress(action, size) as progress:
@@ -157,7 +149,7 @@ def _copy(
                 try:
                     for chunk in file.chunks(0, file.size):
                         if unreadable:
-                            progress.report_unreadable(shown / name)
+                            progress.report_unreadable(name)
                             unreadable.clear()
                         writer.write(chunk)
                         sha512.update(chunk)
@@ -173,7 +165,7 @@ def _copy(
                 if sha512.hexdigest() != digests[name]:
                     damaged.add(name)
                     if not lost:
-                        progress.report(f"{shown / name} - damaged")
+                        progress.report(f"{name} - damaged")
             elif lost or (not digests and file.size):
                 damaged.add(name)
     return damaged
@@ -244,7 +236,6 @@ def _repair(
                 {},
                 sum(path.stat().st_size for path in recovery),
                 "Copying",
-                Path(),
             )
         print()
         repaired = _run_repair(disc, index, output, report, digests)
@@ -290,7 +281,7 @@ def _run_repair(
         )
         for name, file in report.damaged.items():
             blocks = f"{file.damaged} of {count_text(file.blocks, 'block')} damaged"
-            print(f"        {output / name} ({blocks})")
+            print(f"        {name} ({blocks})")
 
     folders = {(output / name).parent for name in report.damaged}
     before = {path for folder in folders if folder.is_dir() for path in folder.iterdir()}

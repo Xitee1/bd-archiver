@@ -271,7 +271,7 @@ class Par2RepairProgress(Par2ScanProgress):
         if target := _TARGET_RE.fullmatch(record):
             if target[2] == "found" or target[1] in self.known:
                 return ""
-            problem = log.warn_line(f"{self.base_dir}/{target[1]} - {target[2]}") + "\n"
+            problem = log.warn_line(f"{target[1]} - {target[2]}") + "\n"
             if self.tty and self.live is not None:
                 return CLEAR_LINE + problem + self._live_line()
             return problem
