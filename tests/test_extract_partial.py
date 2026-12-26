@@ -1,9 +1,12 @@
 """Partial-set extraction: report files and the read mode per generation."""
 
+import argparse
 import contextlib
 import io
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -248,6 +251,176 @@ class ArchiveCatalogTests(unittest.TestCase):
 
         res, out = self.run_extract(staging, sequential=True, catalog=catalog)
         self.assertTrue(any(p.stat().st_size > 0 for p in out.iterdir()))
+
+
+@unittest.skipUnless(shutil.which("dar"), "dar is not installed")
+class PartialFolderTests(unittest.TestCase):
+    """Files in folders whose own entry is on a slice that was not supplied."""
+
+    SLICE = 1024 * 1024
+    FILE = 300 * 1024
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.src = self.root / "src"
+        self.out = self.root / "out"
+
+    def tearDown(self):
+        for path in self.root.rglob("*"):
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o755)
+        self.tmp.cleanup()
+
+    def add(self, folder, count):
+        path = self.src / folder
+        path.mkdir(parents=True)
+        for i in range(count):
+            (path / f"f{i:02d}.bin").write_bytes(os.urandom(self.FILE))
+
+    def finish_folders(self, modes=None):
+        """Give every folder an extended attribute, a mode and an old mtime."""
+        for path in sorted((p for p in self.src.rglob("*") if p.is_dir()), reverse=True):
+            rel = str(path.relative_to(self.src))
+            try:
+                os.setxattr(path, "user.bd-archive-test", rel.encode())
+            except OSError as exc:
+                self.skipTest(f"no user extended attributes here: {exc}")
+            path.chmod((modes or {}).get(rel, 0o755))
+            os.utime(path, (1_000_000_000, 1_000_000_000))
+
+    def create(self):
+        """Archive the source; returns the slice number of every entry."""
+        archive = self.root / "archive"
+        archive.mkdir()
+        with _quiet():
+            dar.create_sliced(archive / "A-gen1", self.src, self.SLICE, "none", None)
+            dar.isolate_catalog(archive / "A-gen1")
+        listing = subprocess.run(
+            ["dar", "-l", str(archive / "A-gen1-catalog"), "-Q", "-Tslice"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        slices = {}
+        for line in listing.splitlines():
+            if m := re.match(r"(\d+)(?:-(\d+))?\t.*[a-z-][-rwxsStT]{9} (.+)$", line):
+                slices[m[3]] = set(range(int(m[1]), int(m[2] or m[1]) + 1))
+        self.last = max(max(s) for s in slices.values())
+        self.assertEqual(self.last, len(list(archive.glob("A-gen1.[0-9]*.dar"))))
+        return slices
+
+    def disc(self, number):
+        folder = self.root / f"disc_{number:04d}" / "A-gen1"
+        folder.mkdir(parents=True)
+        shutil.copy2(self.root / "archive" / f"A-gen1.{number:04d}.dar", folder)
+        shutil.copy2(self.root / "archive" / f"A-gen1.{number:04d}.dar.sha512", folder)
+        return str(folder.parent)
+
+    def extract(self, *numbers):
+        """Run the extract command with the given discs and the catalog."""
+        args = argparse.Namespace(
+            iso=[self.disc(n) for n in numbers],
+            device=None,
+            output=str(self.out),
+            workdir=None,
+            catalog=[str(self.root / "archive" / "A-gen1-catalog.0001.dar")],
+        )
+        with (
+            mock.patch.object(extract, "prompt_yn", return_value=True),
+            self.assertRaises(SystemExit) as stop,
+            _quiet(),
+        ):
+            extract.cmd_extract(args)
+        self.assertEqual(stop.exception.code, 1)
+
+    def report(self):
+        """The two lists of missing-files.txt."""
+        files, folders = [], []
+        current = None
+        for line in (self.out / MISSING_FILES_NAME).read_text().splitlines():
+            if line.startswith("## "):
+                current = folders if "folder(s)" in line else files
+            elif line and not line.startswith("#"):
+                current.append(line)
+        return files, folders
+
+    def check(self, slices, supplied):
+        """Everything stored on the supplied slices is back, the rest reported."""
+        files, folders = self.report()
+        for rel, needed in slices.items():
+            source, target = self.src / rel, self.out / rel
+            complete = needed <= set(supplied)
+            if source.is_dir():
+                self.assertEqual(target.stat().st_mode, source.stat().st_mode, rel)
+                self.assertEqual(target.stat().st_mtime, source.stat().st_mtime, rel)
+                self.assertEqual(rel in folders, not complete, rel)
+                self.assertEqual("user.bd-archive-test" in os.listxattr(target), complete, rel)
+            else:
+                self.assertEqual(rel in files, not complete, rel)
+                if complete:
+                    self.assertEqual(target.read_bytes(), source.read_bytes(), rel)
+                elif target.exists():
+                    self.assertGreater(target.stat().st_size, 0, rel)
+        self.assertEqual(len(files) + len(folders), len(set(files + folders)))
+
+    def test_last_disc_restores_files_of_a_folder_entered_on_disc_one(self):
+        self.add("data", 6)
+        self.finish_folders()
+        slices = self.create()
+        self.assertEqual((self.last, slices["data"]), (2, {1}))
+        self.extract(2)
+        self.check(slices, [2])
+        self.assertTrue(any(s == {2} for s in slices.values()))
+
+    def test_first_disc_alone_reports_every_file_below_a_missing_folder(self):
+        for folder in ("a", "b", "c"):
+            self.add(f"{folder}/sub", 5)
+        self.finish_folders()
+        slices = self.create()
+        self.assertTrue(any(1 not in slices[folder] for folder in ("a", "b", "c")))
+        self.extract(1)
+        files, folders = self.report()
+        missing = [
+            rel for rel, needed in slices.items() if needed != {1} and (self.src / rel).is_file()
+        ]
+        self.assertEqual(sorted(files), sorted(missing))
+        self.assertEqual(folders, [])
+
+    def test_middle_and_last_disc_restore_nested_folders(self):
+        for folder in ("a", "a/b", "a/.hidden", "z"):
+            self.add(folder, 4)
+        self.add("a/b/c", 8)
+        self.finish_folders({"a/b": 0o750, "a/b/c": 0o555, "z": 0o555})
+        slices = self.create()
+        deep = [rel for rel in slices if rel.startswith("a/b/c/")]
+        below_missing = 0
+        for middle in range(2, self.last):
+            with self.subTest(middle=middle):
+                self.out = self.root / f"out-{middle}"
+                for stale in self.root.glob("disc_*"):
+                    stale.rename(self.root / f"used-{middle}-{stale.name}")
+                self.extract(middle, self.last)
+                self.check(slices, [middle, self.last])
+                supplied = {middle, self.last}
+                if not supplied & (slices["a"] | slices["a/b"] | slices["a/b/c"]):
+                    below_missing += sum(slices[rel] <= supplied for rel in deep)
+        self.assertGreater(below_missing, 0)
+
+    def test_deletion_of_a_file_that_was_not_restored_is_no_failure(self):
+        self.src.mkdir()
+        for name in ("keep.txt", "gone.txt"):
+            (self.src / name).write_text(name)
+        gen1, gen2 = self.root / "A-gen1", self.root / "A-gen2"
+        self.out.mkdir()
+        with _quiet():
+            dar.create_sliced(gen1, self.src, self.SLICE, "none", None)
+            (self.src / "gone.txt").unlink()
+            (self.src / "new.txt").write_text("new")
+            dar.create_sliced(gen2, self.src, self.SLICE, "none", None, ref_catalog=gen1)
+            result = dar.extract(gen2, self.out, overwrite=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual([p.name for p in self.out.iterdir()], ["new.txt"])
 
 
 if __name__ == "__main__":

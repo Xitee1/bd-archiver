@@ -1,5 +1,7 @@
 import contextlib
+import os
 import shutil
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -570,6 +572,26 @@ def _extract_generation(
     return res, True
 
 
+def _output_relative(raw: str, output_dir: Path) -> str:
+    """Path dar printed, relative to the output dir (unchanged if outside)."""
+    try:
+        return str(Path(raw).resolve().relative_to(output_dir.resolve()))
+    except ValueError:
+        return raw
+
+
+def _files_below(folders: list[str], catalog_base: Path | None, output_dir: Path) -> list[str]:
+    """Name the files of folders dar left out as a whole. A folder without
+    files, or without a catalog to look them up, is named itself."""
+    if not folders:
+        return []
+    saved = dar.list_saved_files(catalog_base) if catalog_base is not None else []
+    reported: list[str] = []
+    for folder in (_output_relative(f, output_dir) for f in folders):
+        reported += [f for f in saved if f.startswith(f"{folder}/")] or [folder]
+    return reported
+
+
 def _cleanup_skipped(skipped: list[str], output_dir: Path) -> list[str]:
     """Remove the 0-byte placeholders dar leaves for files whose slice
     was absent, and return their paths relative to the output dir.
@@ -593,8 +615,21 @@ def _cleanup_skipped(skipped: list[str], output_dir: Path) -> list[str]:
         reported.append(rel)
         with contextlib.suppress(OSError):
             if path.is_file() and path.stat().st_size == 0:
-                path.unlink()
+                _unlink_keeping_folder(path)
     return reported
+
+
+def _unlink_keeping_folder(path: Path) -> None:
+    """Delete a file, also from a read-only folder, and leave the folder's
+    restored permissions and times as they are."""
+    folder = path.parent
+    before = folder.stat()
+    folder.chmod(stat.S_IMODE(before.st_mode) | stat.S_IWUSR)
+    try:
+        path.unlink()
+    finally:
+        folder.chmod(stat.S_IMODE(before.st_mode))
+        os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
 _CORRUPTED_REPORT_HEADER = "# bd-archive: corrupted-files manifest"
@@ -921,6 +956,7 @@ def cmd_extract(args):
 
     all_corrupted: list[str] = []
     all_skipped: list[str] = []
+    all_bare_folders: list[str] = []
     stopped: list[str] = []
     for gen in sorted_gens:
         plan = plans[gen]
@@ -934,6 +970,10 @@ def cmd_extract(args):
         res, sequential = _extract_generation(plan, staging, output_dir)
         all_corrupted.extend(res.corrupted)
         all_skipped.extend(_cleanup_skipped(res.skipped, output_dir))
+        all_skipped.extend(_files_below(res.skipped_folders, plan.catalog_base, output_dir))
+        for folder in (_output_relative(f, output_dir) for f in res.bare_folders):
+            if folder not in all_bare_folders:
+                all_bare_folders.append(folder)
         if res.missing_slice == dar.LAST_SLICE:
             # Random access could not even open the archive: the final
             # slice carries the slice layout, so it is never optional.
@@ -975,7 +1015,8 @@ def cmd_extract(args):
             )
             sys.exit(1)
 
-    if not all_corrupted and not unrepairable_slices and not all_skipped and not stopped:
+    missing = bool(all_skipped or all_bare_folders or stopped)
+    if not all_corrupted and not unrepairable_slices and not missing:
         log.ok("Extraction complete!")
     else:
         log.warn(
@@ -983,6 +1024,11 @@ def cmd_extract(args):
             f"{len(all_corrupted)} file(s) with bad CRC, "
             f"{len(unrepairable_slices)} slice(s) unrepairable, "
             f"{len(all_skipped)} file(s) not restored (slice not supplied)"
+            + (
+                f", {len(all_bare_folders)} folder(s) without their attributes"
+                if all_bare_folders
+                else ""
+            )
             + (f", {len(stopped)} generation(s) cut short" if stopped else "")
         )
 
@@ -1024,7 +1070,7 @@ def cmd_extract(args):
     # damaged, simply absent from the output. Their own manifest doubles
     # as the shopping list of what a later run with more discs recovers.
     missing_path: Path | None = None
-    if all_skipped or stopped:
+    if missing:
         lines = [
             "# Content of this archive that was NOT restored, because the",
             "# slice holding it was not among the supplied discs/images.",
@@ -1049,6 +1095,13 @@ def cmd_extract(args):
         if all_skipped:
             lines.append(f"## {len(all_skipped)} file(s) not restored:")
             lines += all_skipped
+            lines.append("")
+        if all_bare_folders:
+            lines.append(f"## {len(all_bare_folders)} folder(s) without their attributes:")
+            lines.append("# These folders exist in the output with their permissions and")
+            lines.append("# times. Their extended attributes, ACLs and chattr flags are on")
+            lines.append("# a slice that was not supplied.")
+            lines += all_bare_folders
         missing_path = _write_report(output_dir, MISSING_FILES_NAME, _MISSING_REPORT_HEADER, lines)
     else:
         # A re-run that recovered everything must not leave the previous
@@ -1080,5 +1133,5 @@ def cmd_extract(args):
 
     # Non-zero exit when the restore was not fully clean — corruption
     # found, or content left out because its slice was not supplied.
-    if all_corrupted or unrepairable_slices or all_skipped or stopped:
+    if all_corrupted or unrepairable_slices or missing:
         sys.exit(1)

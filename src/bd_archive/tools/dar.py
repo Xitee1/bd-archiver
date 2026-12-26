@@ -22,6 +22,30 @@ _BAD_CRC_RE = re.compile(r"Error while restoring (.+?) : Bad CRC")
 # 0-byte placeholders — the caller has to deal with them.
 _SKIPPED_RE = re.compile(r"^(.+) not restored \(user choice\)$")
 
+# Follows the line above when the entry is a folder: dar leaves out
+# everything below it, including files stored on the supplied slices.
+_FOLDER_SKIPPED = "No file in this directory will be restored."
+
+# An incremental deletes a file that is not in the output, because an
+# earlier generation could not restore it. dar counts that as a failure
+# and exits with 5, although nothing is left to do.
+_ALREADY_ABSENT_RE = re.compile(r"^Error while restoring .+ : Cannot remove non-existent file")
+_FAILED_COUNT_RE = re.compile(r"^(\d+) inode\(s\) failed to restore")
+_EXIT_DATA_ERROR = 5
+
+# Keeps dar from reading the attributes (EA and FSA) of folders that
+# already exist in the output. The overwriting policy covers entering a
+# folder; everything else is overwritten as with -wa alone. On leaving a
+# folder dar reads its FSA again to look for an HFS+ creation date, which
+# Linux cannot set anyway, so that family is left out.
+_KEEP_FOLDER_ATTRIBUTES = ["-/", "{D&~D}[Op] Oo", "--fsa-scope", "extX"]
+
+# Lines a folder pass prints without anything being wrong.
+_FOLDER_PASS_ROUTINE_RE = re.compile(
+    r"^(No terminal found .*|Auto detecting .*|.+ not restored \(user choice\)|"
+    rf"{re.escape(_FOLDER_SKIPPED)}|)$"
+)
+
 # A slice dar cannot do without: sequential read stops at the first hole
 # (first pattern), random access needs the final slice because the slice
 # layout lives in its trailer (second pattern). Either way dar aborts the
@@ -147,6 +171,23 @@ def list_catalog_paths(catalog_base: Path) -> set[str]:
     return paths
 
 
+# The first column group of a folder in dar's listing ends with its
+# permissions and owner.
+_LISTED_FOLDER_RE = re.compile(r"\]\s+d[-rwxsStT]{9}\s")
+
+
+def list_saved_files(catalog_base: Path) -> list[str]:
+    """Return the relative paths whose content this generation stores,
+    without folders and without entries that are unchanged or removed."""
+    r = run(["dar", "-l", str(catalog_base), "-as", "-Q"], capture=True, check=True)
+    files: list[str] = []
+    for line in r.stdout.splitlines():
+        fields = line.split("\t", 4)
+        if len(fields) == 5 and not _LISTED_FOLDER_RE.search(fields[0]):
+            files.append(fields[4])
+    return files
+
+
 def isolate_catalog(base_path: Path):
     """Isolate the catalog into a separate dar archive with sha512 hashes."""
     run(
@@ -206,12 +247,98 @@ class ExtractResult:
     `returncode` alone is not enough to judge a restore: dar exits 0
     even when per-file CRC errors occurred, and exits 4 when it gave up
     on a missing slice after already restoring part of the archive.
+
+    What is missing because its slice is absent: `skipped` names files,
+    `skipped_folders` folders left out with everything below them, and
+    `bare_folders` folders restored without their attributes (EA and FSA).
     """
 
     returncode: int
     corrupted: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    skipped_folders: list[str] = field(default_factory=list)
+    bare_folders: list[str] = field(default_factory=list)
     missing_slice: str | None = None
+
+
+def _run_extract(cmd: list[str], quiet: bool = False) -> tuple[ExtractResult, list[str]]:
+    """Run one `dar -x`; returns the parsed result and dar's output lines."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+
+    result = ExtractResult(returncode=0)
+    lines: list[str] = []
+    already_absent = failed = 0
+    try:
+        with proc.stdout:
+            for line in proc.stdout:
+                lines.append(line.strip())
+                if not quiet:
+                    print(f"  [dar] {line}", end="")
+                if m := _BAD_CRC_RE.search(line):
+                    result.corrupted.append(m.group(1).strip())
+                elif m := _SKIPPED_RE.match(line.strip()):
+                    result.skipped.append(m.group(1).strip())
+                elif line.strip() == _FOLDER_SKIPPED and result.skipped:
+                    result.skipped_folders.append(result.skipped.pop())
+                elif m := _MISSING_SLICE_RE.search(line):
+                    result.missing_slice = m.group(1).strip()
+                elif _MISSING_LAST_RE.search(line):
+                    result.missing_slice = LAST_SLICE
+                elif _ALREADY_ABSENT_RE.match(line):
+                    already_absent += 1
+                elif m := _FAILED_COUNT_RE.match(line.strip()):
+                    failed = int(m.group(1))
+        proc.wait()
+    except KeyboardInterrupt:
+        # Own session → the tty's SIGINT never reached dar; kill it here.
+        # Signal the whole process group (dar is its leader, see
+        # start_new_session) so nothing it spawned outlives the cancel.
+        _kill_group(proc)
+        raise
+    only_absent = already_absent > 0 and failed == already_absent
+    if proc.returncode != _EXIT_DATA_ERROR or not only_absent:
+        result.returncode = proc.returncode
+    return result, lines
+
+
+def _create_folders(cmd: list[str]) -> list[str]:
+    """Create the archive's folders in the output before random access
+    restores the files; returns those whose attributes were unreachable.
+
+    dar reads a folder's EA and FSA right after creating it. They are
+    stored in the slice holding the folder's entry. If that slice is
+    absent, dar gives up on the folder and everything below it, although
+    the files may be on supplied slices. The folder itself exists by then,
+    so another pass with _KEEP_FOLDER_ATTRIBUTES enters it and gets to the
+    folders below. Folders with reachable attributes get them here.
+
+    `--comparison-field=mtime` leaves the permissions to the file pass: a
+    read-only folder could not be filled otherwise.
+    """
+    cmd = [*cmd, "--comparison-field=mtime", "-q", "-X", "*", "-X", ".*"]
+    bare: list[str] = []
+    shown: set[str] = set()
+    while True:
+        result, lines = _run_extract(cmd + (_KEEP_FOLDER_ATTRIBUTES if bare else []), quiet=True)
+        if result.missing_slice is not None:
+            # The archive cannot be opened; the file pass reports it.
+            return bare
+        for line in lines:
+            if line not in shown and not _FOLDER_PASS_ROUTINE_RE.match(line):
+                shown.add(line)
+                print(f"  [dar] {line}")
+        new = [folder for folder in result.skipped_folders if folder not in bare]
+        if not new:
+            return bare
+        bare += new
 
 
 def extract(
@@ -247,7 +374,9 @@ def extract(
       slice, whose trailer holds the slice layout. In exchange it
       restores from any subset of the remaining slices, reporting each
       unreachable file in `skipped` (dar leaves those behind as 0-byte
-      placeholders). Without the final slice dar refuses to open the
+      placeholders). Folders are created first (see _create_folders);
+      those whose attributes are on an absent slice are in
+      `bare_folders`. Without the final slice dar refuses to open the
       archive at all and `missing_slice` comes back as LAST_SLICE.
 
     Set overwrite=True to make dar replace existing files without
@@ -255,7 +384,7 @@ def extract(
     top of a previously-extracted generation, where later gens
     update files that earlier gens already restored.
     """
-    cmd = ["dar", "-x", str(base_path), "-R", str(output_dir), "-O"]
+    cmd = ["dar", "-x", str(base_path), "-R", str(output_dir)]
     if sequential:
         cmd.append("--sequential-read")
     if overwrite:
@@ -267,35 +396,10 @@ def extract(
         # be lost past PAR2's repair threshold), and is what makes
         # random-access mode work on a partial slice set.
         cmd += ["-A", str(catalog_base)]
+    if sequential:
+        return _run_extract([*cmd, "-O"])[0]
 
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
-    assert proc.stdout is not None
-
-    result = ExtractResult(returncode=0)
-    try:
-        for line in proc.stdout:
-            print(f"  [dar] {line}", end="")
-            if m := _BAD_CRC_RE.search(line):
-                result.corrupted.append(m.group(1).strip())
-            elif m := _SKIPPED_RE.match(line.strip()):
-                result.skipped.append(m.group(1).strip())
-            elif m := _MISSING_SLICE_RE.search(line):
-                result.missing_slice = m.group(1).strip()
-            elif _MISSING_LAST_RE.search(line):
-                result.missing_slice = LAST_SLICE
-        proc.wait()
-    except KeyboardInterrupt:
-        # Own session → the tty's SIGINT never reached dar; kill it here.
-        # Signal the whole process group (dar is its leader, see
-        # start_new_session) so nothing it spawned outlives the cancel.
-        _kill_group(proc)
-        raise
-    result.returncode = proc.returncode
+    bare_folders = _create_folders(cmd)
+    result, _ = _run_extract([*cmd, "-O", *_KEEP_FOLDER_ATTRIBUTES])
+    result.bare_folders = bare_folders
     return result
