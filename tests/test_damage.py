@@ -7,6 +7,7 @@ import hashlib
 import io
 import os
 import random
+import re
 import shutil
 import subprocess
 import tempfile
@@ -16,10 +17,12 @@ from unittest.mock import Mock, patch
 
 from bd_archive.archive.disc_reader import AREA_END, CLUSTER, DiscReader
 from bd_archive.archive.par2_check import check_par2
+from bd_archive.archive.raw import find_raw_disc
 from bd_archive.archive.verify import verify_disc
 from bd_archive.commands import burn, extract, extract_raw
 from bd_archive.tools import par2
 from bd_archive.tools.par2 import VerifyResult
+from bd_archive.ui.par2_progress import Par2RepairProgress
 
 BLOCK = 100_000
 KEEP = "Keep this disc? (k = keep, r = retry verification, q = cancel): "
@@ -366,15 +369,174 @@ class DamagedDiscTests(TemporaryTests):
                     for path in [self.index, self.volume]:
                         (self.root / path.name).rename(path)
 
-    def test_extract_names_damaged_files_and_repair_numbers(self):
+    def test_extract_output_of_a_disc_that_cannot_be_repaired(self):
         ranges = {self.big: [(0, 8 * CLUSTER)]}
-        disc = extract.find_raw_disc(self.disc)
+        disc = find_raw_disc(self.disc)
         with read_errors(ranges):
             intact, output = quiet(extract_raw.extract_raw, disc, self.output)
         self.assertFalse(intact)
-        self.assertIn("repair NOT possible", output)
-        self.assertIn("Recovery blocks needed: 6 of 5 (120%)", output)
-        self.assertIn("Still damaged: Media/Films/big.bin", output)
+        self.assertEqual(
+            self.normalized(output),
+            """
+
+── Copy raw disc 1 ──
+
+[INFO]  Copying & Checking 4 files (1.1 MiB)
+[WARN]  <output>/Media/Films/big.bin - unreadable (Input/output error)
+Copying & Checking: 100.0%  |  <rate>
+[WARN]  4 files checked: 3 ok, 1 damaged
+
+
+── Checking the recovery data ──
+
+Loading: 100.0%  |  <rate>
+Scanning: 100.0%  |  <rate>
+[ ERR]  1 damaged spot (found 4 of 10 blocks), repair NOT possible
+
+You have 8 out of 14 data blocks available, 6 are damaged.
+You have 5 out of 5 recovery blocks available.
+Not enough recovery blocks available, need 6 but only 5 are available.
+
+
+── Result ──
+
+[ ERR]  Still damaged: <output>/Media/Films/big.bin
+[ ERR]  Copied with damaged files to <output>
+""",
+        )
+
+    def normalized(self, output):
+        """Replace what depends on the run or on the par2 version."""
+        output = output.replace(str(self.output), "<output>")
+        output = re.sub(r"  \|  [\d.]+ \w+/s  \|  ETA \d+m\d\ds", "  |  <rate>", output)
+        return re.sub(r"Loaded \d+ new packets\n", "Loaded <n> new packets\n", output)
+
+    def test_extract_output_of_an_intact_disc(self):
+        intact, output = quiet(extract_raw.extract_raw, find_raw_disc(self.disc), self.output, 2)
+        self.assertTrue(intact)
+        self.assertEqual(
+            self.normalized(output),
+            """
+
+── Copy raw disc 2 ──
+
+[INFO]  Copying & Checking 4 files (1.1 MiB)
+Copying & Checking: 100.0%  |  <rate>
+[  OK]  4 files checked: 4 ok, 0 damaged
+
+
+── Result ──
+
+[  OK]  4 files copied
+[  OK]  Copy complete: <output>
+""",
+        )
+
+    def test_extract_output_of_a_repaired_disc(self):
+        self.other.unlink()
+        # One damaged recovery block leaves exactly as many as needed.
+        with self.volume.open("r+b") as file:
+            file.seek(1000)
+            file.write(b"wrong")
+        with read_errors({self.big: [(210_000, 210_001)]}):
+            intact, output = quiet(extract_raw.extract_raw, find_raw_disc(self.disc), self.output)
+        self.assertTrue(intact)
+        # The last progress before a file ends depends on the par2 version.
+        output = re.sub(r"(Verifying \w+ files.*\n+)Scanning: [\d.]+%", r"\1Scanning: <n>%", output)
+        output = re.sub(r"Repairing: [\d.]+%", "Repairing: <n>%", output)
+        self.assertEqual(
+            self.normalized(output),
+            f"""
+
+── Copy raw disc 1 ──
+
+[INFO]  Copying & Checking 3 files (976.6 KiB)
+[WARN]  <output>/Media/other [1].bin - missing
+[WARN]  <output>/Media/Films/big.bin - unreadable (Input/output error)
+Copying & Checking: 100.0%  |  <rate>
+[WARN]  4 files checked: 2 ok, 2 damaged
+
+
+── Checking the recovery data ──
+
+[WARN]  {self.volume.name} - damaged
+Loading: 100.0%  |  <rate>
+Scanning: 100.0%  |  <rate>
+[WARN]  3 damaged spots (found 9 of 13 blocks), repair possible
+
+Loading "recovery.par2".
+Loaded <n> new packets
+Loading "{self.volume.name}".
+Loaded 4 new packets including 4 recovery blocks
+
+Recovery set: 3 files with recovery data, 0 files without recovery data.
+The block size used was 100000 bytes.
+The total size of the data files is 1201242 bytes.
+
+Verifying source files:
+Scanning: <n>%  |  <rate>
+Scanning extra files:
+
+You have 10 out of 14 data blocks available, 4 are damaged.
+You have 4 out of 5 recovery blocks available, 1 is damaged.
+Need 4 out of 4 recovery blocks to repair the damaged data blocks.
+
+
+── Repair ──
+
+[INFO]  Repairing 2 files with 4 recovery blocks:
+        <output>/Media/Films/big.bin (1 of 10 blocks damaged)
+        <output>/Media/other [1].bin (3 of 3 blocks damaged)
+Computing Reed Solomon matrix.
+Constructing: done.
+Solving: done.
+Repairing: <n>%
+Wrote 1201234 bytes to disk
+
+
+── Verifying repaired files ──
+
+Scanning: <n>%
+Repair complete.
+
+
+── Result ──
+
+[  OK]  2 files repaired
+[  OK]  3 files copied
+[  OK]  Copy complete: <output>
+""",
+        )
+
+    def test_failed_and_unknown_par2_output_is_shown(self):
+        fake = self.root / "bin/par2"
+        fake.parent.mkdir()
+        fake.write_text(
+            "#!/bin/sh\n"
+            "printf 'Scanning: 1.0%%\\rScanning: 2.0%%\\r'\n"
+            "echo 'Repair is required.'\n"
+            "echo 'Something new' >&2\n"
+            "echo 'Target: \"other\" - damaged. Found 1 of 2 data blocks.'\n"
+            "exit 5\n"
+        )
+        fake.chmod(0o755)
+        progress = Par2RepairProgress(self.output, {"known"}, self.fail)
+        with patch.dict(os.environ, {"PATH": f"{fake.parent}:{os.environ['PATH']}"}):
+            success, output = quiet(
+                lambda: par2.repair(self.index, base_dir=self.output, progress=progress)
+            )
+        self.assertFalse(success)
+        self.assertEqual(
+            output.replace(str(self.output), "<output>"),
+            "Scanning: 2.0%\n"
+            "Something new\n"
+            "[WARN]  <output>/other - damaged. Found 1 of 2 data blocks\n"
+            "[ ERR]  par2 failed (exit 5), its complete output:\n"
+            "Scanning: 2.0%\n"
+            "Repair is required.\n"
+            "Something new\n"
+            'Target: "other" - damaged. Found 1 of 2 data blocks.\n',
+        )
 
     def test_extract_never_overwrites_and_copies_several_discs(self):
         existing = self.output / "Info.txt"
@@ -458,7 +620,7 @@ class LegacyLayoutTests(TemporaryTests):
                     (metadata / "raw-v3").touch()
                 output = self.root / f"output{version}"
                 output.mkdir()
-                raw = extract.find_raw_disc(disc)
+                raw = find_raw_disc(disc)
                 self.assertEqual(raw.version, version)
                 intact, _ = quiet(extract_raw.extract_raw, raw, output)
                 self.assertTrue(intact)

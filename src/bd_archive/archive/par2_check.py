@@ -39,14 +39,23 @@ class _SourceFile:
     block_md5s: list[bytes]  # the last block is padded with zeros
 
 
+@dataclass(frozen=True)
+class DamagedFile:
+    size: int  # when intact
+    damaged: int  # blocks
+    blocks: int
+
+
 @dataclass
 class Par2Report:
     needed: int = 0  # damaged data blocks, each rebuilt by one recovery block
     available: int = 0  # intact recovery blocks
+    data_blocks: int = 0  # of all protected files, also of those not checked
+    recovery_blocks: int = 0  # written to the disc, intact or not
     spots: int = 0  # separate damaged places in data and recovery files
     unreadable_bytes: int = 0
     recovery_unreadable: bool = False  # par2 cannot read past errors in its own files
-    damaged: dict[str, int] = field(default_factory=dict)  # data file -> its size when intact
+    damaged: dict[str, DamagedFile] = field(default_factory=dict)
     intact: set[str] = field(default_factory=set)
 
     @property
@@ -65,20 +74,30 @@ def recovery_files(index: Path) -> list[Path]:
     )
 
 
-def check_par2(index: Path, base_dir: Path, files: set[str] | None = None) -> Par2Report:
+def check_par2(
+    index: Path, base_dir: Path, files: set[str] | None = None, *, name_files: bool = True
+) -> Par2Report:
     """Check the files protected by a PAR2 index, or only the named ones.
 
-    File names are relative to base_dir. Every file is read once. Raises ValueError
+    File names are relative to base_dir. Every file is read once. Damaged files are
+    named while scanning, unless the caller does that itself. Raises ValueError
     if the index data needed to check the files is itself lost.
     """
     report = Par2Report()
     sources = _load_recovery_set(index, report)
+    report.data_blocks = sum(len(source.block_md5s) for source in sources)
     if files is not None:
         sources = [source for source in sources if source.name in files]
     with FileScanProgress("Scanning", sum(source.size for source in sources)) as progress:
-        reader = DiscReader(lambda path: progress.report_unreadable(path.relative_to(base_dir)))
+        reader = DiscReader(
+            (lambda path: progress.report_unreadable(path.relative_to(base_dir)))
+            if name_files
+            else None
+        )
         for source in sources:
-            _check_source(source, base_dir, reader, report, progress)
+            problem = _check_source(source, base_dir, reader, report, progress)
+            if problem and name_files:
+                progress.report(problem)
     return report
 
 
@@ -124,6 +143,10 @@ def _load_recovery_set(index: Path, report: Par2Report) -> list[_SourceFile]:
                 report.unreadable_bytes += file.unreadable_bytes
                 report.recovery_unreadable |= bool(file.unreadable)
     report.available = len(exponents)
+    volumes = [PAR2_RECOVERY_RE.search(path.name) for path in paths]
+    report.recovery_blocks = max(
+        report.available, sum(int(volume[1]) for volume in volumes if volume)
+    )
 
     if not block_size or any(i not in descriptions or i not in checksums for i in file_ids):
         raise ValueError(f"PAR2 file is incomplete: {index}")
@@ -199,7 +222,8 @@ def _check_source(
     reader: DiscReader,
     report: Par2Report,
     progress: FileScanProgress,
-) -> None:
+) -> str | None:
+    """Add one file to the report; return its damage unless that was a reported read error."""
     blocks = len(source.block_md5s)
     base = progress.done
     progress.reading(source.name)
@@ -210,10 +234,9 @@ def _check_source(
             raise
         report.needed += blocks
         report.spots += 1
-        report.damaged[source.name] = source.size
-        progress.report(f"{source.name} - missing")
+        report.damaged[source.name] = DamagedFile(source.size, blocks, blocks)
         progress.update(base + source.size)
-        return
+        return f"{source.name} - missing"
     with file:
         damaged = _damaged_blocks(file, source, progress)
         # Each unreadable range is one spot, and so is each run of wrong blocks
@@ -230,14 +253,13 @@ def _check_source(
     progress.update(base + source.size)
     if not spots:
         report.intact.add(source.name)
-        return
-    if silent or not damaged:
-        progress.report(
-            f"{source.name} - damaged (found {blocks - len(damaged)} of {blocks} blocks)"
-        )
+        return None
     report.needed += len(damaged)
     report.spots += spots
-    report.damaged[source.name] = source.size
+    report.damaged[source.name] = DamagedFile(source.size, len(damaged), blocks)
+    if silent or not damaged:
+        return f"{source.name} - damaged (found {blocks - len(damaged)} of {blocks} blocks)"
+    return None
 
 
 def _damaged_blocks(

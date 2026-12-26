@@ -3,7 +3,8 @@ from pathlib import Path
 
 from bd_archive.constants import PAR2_RECOVERY_RE
 from bd_archive.shell.runner import run
-from bd_archive.ui.par2_progress import Par2CreateProgress, Par2ScanProgress
+from bd_archive.ui.logger import log
+from bd_archive.ui.par2_progress import Par2CreateProgress, Par2RepairProgress, Par2ScanProgress
 
 
 class VerifyResult(Enum):
@@ -96,23 +97,31 @@ def verify(par2_index: Path, *, base_dir: Path | None = None) -> VerifyResult:
     return VerifyResult.BROKEN
 
 
-def repair(par2_index: Path, *, base_dir: Path | None = None) -> bool:
+def repair(
+    par2_index: Path,
+    *,
+    base_dir: Path | None = None,
+    progress: Par2RepairProgress | None = None,
+) -> bool:
     """Repair files next to the index, or below base_dir with the index elsewhere.
 
     par2 only reads the PAR2 files, so they may be on a disc. It keeps each damaged
     version as <file>.1; its purge option would delete the PAR2 files as well.
     """
-    if base_dir is not None:
-        progress = Par2ScanProgress(base_dir)
+    base_args = [f"-B{base_dir.resolve()}"] if base_dir is not None else []
+    if progress is not None:
         r = run(
-            ["par2", "repair", f"-B{base_dir.resolve()}", str(par2_index.resolve())],
+            ["par2", "repair", *base_args, str(par2_index.resolve())],
             check=False,
             output_transform=progress,
         )
         print(progress.finish(), end="", flush=True)
+        if r.returncode != 0:
+            log.error(f"par2 failed (exit {r.returncode}), its complete output:")
+            print(progress.complete_output(), end="", flush=True)
         return r.returncode == 0
     # Repair's Loading /
     # Constructing / Verifying steps all use \r-updated progress that
     # the line-buffered streamer would swallow.
-    r = run(["par2", "repair", str(par2_index)], check=False, passthrough=True)
+    r = run(["par2", "repair", *base_args, str(par2_index)], check=False, passthrough=True)
     return r.returncode == 0

@@ -400,12 +400,12 @@ def _extract_raw_discs(source: _DeviceSource | _IsoSource, disc: RawDisc, output
     intact = True
     number = 1
     while True:
-        log.step(f"Copy raw disc {number}")
         try:
-            intact &= extract_raw(disc, output_dir)
+            intact &= extract_raw(disc, output_dir, number)
         except OSError as exc:
             raise ValueError(f"Copying stopped: {exc}") from exc
         finally:
+            sys.stdout.flush()  # an error follows on the other stream
             source.close_current()
         number += 1
         mounted = source.open_next(number) if isinstance(source, _IsoSource) else None
@@ -417,9 +417,7 @@ def _extract_raw_discs(source: _DeviceSource | _IsoSource, disc: RawDisc, output
             raise ValueError("Raw and DAR discs cannot be extracted together")
         disc = found
     if not intact:
-        log.error(f"Copied with damaged files to {output_dir}")
         sys.exit(1)
-    log.ok(f"Copy complete: {output_dir}")
 
 
 def cmd_extract(args):
