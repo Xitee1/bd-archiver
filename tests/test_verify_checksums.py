@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import tempfile
@@ -28,8 +29,12 @@ from bd_archive.tools.par2 import VerifyResult
 CHECK_PAR2 = "bd_archive.archive.verify.check_par2"
 REPORTS = {
     VerifyResult.OK: Par2Report(),
-    VerifyResult.REPAIRABLE: Par2Report(needed=1, available=2, spots=1, damaged={"file": 1}),
-    VerifyResult.BROKEN: Par2Report(needed=3, available=2, spots=1, damaged={"file": 1}),
+    VerifyResult.REPAIRABLE: Par2Report(
+        needed=1, available=2, recovery_blocks=2, spots=1, damaged={"file": 1}
+    ),
+    VerifyResult.BROKEN: Par2Report(
+        needed=3, available=2, recovery_blocks=2, spots=1, damaged={"file": 1}
+    ),
 }
 
 
@@ -49,9 +54,11 @@ class ChecksumVerificationTests(unittest.TestCase):
         manifest.write_text(f"{hashlib.sha512(target.read_bytes()).hexdigest()}  {target.name}\n")
         return target, manifest
 
-    def verify(self, expected):
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(verify_disc(self.disc), expected)
+    def verify(self, expected, *, post_burn=False):
+        messages = io.StringIO()
+        with contextlib.redirect_stdout(messages), contextlib.redirect_stderr(messages):
+            self.assertEqual(verify_disc(self.disc, "sample", post_burn=post_burn).result, expected)
+        return messages.getvalue()
 
     def raw(self):
         for name in (".hidden", "Grüße [2024]", "back\\slash", "empty", "data.par2"):
@@ -245,16 +252,42 @@ class ChecksumVerificationTests(unittest.TestCase):
                 self.slice("Other-gen1.0001.dar", directory)
                 catalog, _ = self.slice("Other-gen1-catalog.0001.dar", directory)
                 with patch(CHECK_PAR2, return_value=REPORTS[VerifyResult.REPAIRABLE]):
-                    self.verify(VerifyResult.REPAIRABLE)
+                    output = self.verify(VerifyResult.REPAIRABLE)
+                    self.assertEqual(output.count("No recovery data\n"), 2)
+                    self.assertTrue(
+                        output.endswith(
+                            "[ ERR]  Verification FAILED with damage above the 0% limit\n"
+                        )
+                    )
                     catalog.write_bytes(b"damaged")
-                    self.verify(VerifyResult.BROKEN)
+                    output = self.verify(VerifyResult.BROKEN)
+                    self.assertTrue(output.endswith("[ ERR]  Verification FAILED\n"))
 
-    def test_quiet_success_is_silent(self):
-        self.slice()
-        messages = io.StringIO()
-        with contextlib.redirect_stdout(messages):
-            self.assertEqual(verify_disc(self.disc, quiet=True), VerifyResult.OK)
-        self.assertEqual(messages.getvalue(), "")
+    def test_sha512_output_without_recovery_data(self):
+        self.raw_v3()
+        header = (
+            "\n── Verifying: sample ──\n"
+            "[INFO]  SHA-512 check: .bd-archive/checksums.sha512 (no PAR2 recovery)\n"
+        )
+        self.assertEqual(
+            self.verify(VerifyResult.OK),
+            header + "[  OK]  SHA-512: data intact\n"
+            "[INFO]  No recovery data\n"
+            "[  OK]  Verification passed\n",
+        )
+        self.assertEqual(self.verify(VerifyResult.OK, post_burn=True), "[INFO]  No recovery data\n")
+        failure = (
+            "[ ERR]  SHA-512 verification failed: [Errno 5] Input/output error\n"
+            "[INFO]  No recovery data\n"
+            "[INFO]  Repair possible: no\n"
+            "[ ERR]  Verification FAILED\n"
+        )
+        with patch(
+            "bd_archive.archive.checksums._hash_file_sha512",
+            side_effect=OSError(errno.EIO, "Input/output error"),
+        ):
+            self.assertEqual(self.verify(VerifyResult.BROKEN), header + failure)
+            self.assertEqual(self.verify(VerifyResult.BROKEN, post_burn=True), failure)
 
     def test_post_burn_uses_sha512_without_hardware(self):
         self.slice()
@@ -266,6 +299,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             skip_fit_check=True,
             no_verify=False,
             no_close_tray=False,
+            max_damage=10,
             speed=None,
             write_timeout=DEFAULT_WRITE_TIMEOUT,
             buffer=DEFAULT_RING_BUFFER,
