@@ -111,6 +111,21 @@ class PlanGenerationTests(unittest.TestCase):
         self.assertFalse(plan.sequential)
         self.assertFalse(plan.fallback_sequential)
 
+    def test_first_slice_replaces_the_last_with_a_catalog_and_dar_2_8(self):
+        for last, slices, catalog, version, expected in (
+            (False, [1, 3], True, (2, 8, 0), True),
+            (False, [1, 3], True, (2, 7, 17), False),
+            (False, [1, 3], False, (2, 8, 0), False),
+            (False, [3, 5], True, (2, 8, 0), False),
+            (True, [1, 3], True, (2, 8, 0), False),
+        ):
+            with (
+                self.subTest(last=last, slices=slices, catalog=catalog, version=version),
+                mock.patch.object(dar, "has_last_slice", return_value=last),
+                mock.patch.object(dar, "installed_version", return_value=version),
+            ):
+                self.assertEqual(self.plan(slices, catalog).force_first_slice, expected)
+
 
 class ExtractGenerationTests(unittest.TestCase):
     def plan(self, slices, catalog=None):
@@ -256,6 +271,7 @@ class ArchiveCatalogTests(unittest.TestCase):
 class _DiscSetCase(unittest.TestCase):
     """Archives a source folder and restores it from chosen discs."""
 
+    CATALOG_ON = ()
     SLICE = 1024 * 1024
     FILE = 300 * 1024
 
@@ -307,8 +323,9 @@ class _DiscSetCase(unittest.TestCase):
         for line in listing.splitlines():
             if m := re.match(r"(\d+)(?:-(\d+))?\t.*[a-z-][-rwxsStT]{9} (.+)$", line):
                 slices[m[3]] = set(range(int(m[1]), int(m[2] or m[1]) + 1))
-        self.last = max(max(s) for s in slices.values())
-        self.assertEqual(self.last, len(list(archive.glob(f"A-gen{gen}.[0-9]*.dar"))))
+        # With many files, the last slices hold nothing but the catalog.
+        self.last = len(list(archive.glob(f"A-gen{gen}.[0-9]*.dar")))
+        self.assertGreaterEqual(self.last, max(max(s) for s in slices.values()))
         return slices
 
     def disc(self, number, gen=1):
@@ -317,6 +334,9 @@ class _DiscSetCase(unittest.TestCase):
             folder.mkdir(parents=True)
             shutil.copy2(self.root / "archive" / f"A-gen{gen}.{number:04d}.dar", folder)
             shutil.copy2(self.root / "archive" / f"A-gen{gen}.{number:04d}.dar.sha512", folder)
+            if number in self.CATALOG_ON:
+                for path in (self.root / "archive").glob(f"A-gen{gen}-catalog.*"):
+                    shutil.copy2(path, folder)
         return str(folder.parent)
 
     def extract(self, *numbers):
@@ -737,6 +757,161 @@ class FurtherRunChainTests(_FurtherRunCase):
         self.run_extract(*self.all1, *self.all2, code=0, catalogs=())
         self.assert_final()
         self.assertFalse((self.out / MISSING_FILES_NAME).exists())
+
+
+@unittest.skipUnless(shutil.which("dar"), "dar is not installed")
+class AnyDiscTests(_FurtherRunCase):
+    """Any disc can be read together with disc 1 or the last disc."""
+
+    def setUp(self):
+        super().setUp()
+        if dar.installed_version() < dar.FORCE_FIRST_SLICE_VERSION:
+            self.skipTest("needs dar 2.8.0")
+        # Archives made before the last disc got the catalog, too.
+        self.CATALOG_ON = (1,)
+
+    def build(self):
+        self.add("a", 6)
+        self.add("a/b", 6)
+        self.add("z", 6)
+        self.age_files()
+        slices = self.create()
+        self.assertGreaterEqual(self.last, 6)
+        return slices
+
+    def restore(self, *discs, code=1, out="out"):
+        self.out = self.root / out
+        return self.run_extract(*discs, code=code, catalogs=(), first=True)
+
+    def check_files(self, slices, *runs):
+        """Every file stored completely on the discs of a run is back, the
+        others are listed."""
+        files, _ = self.report()
+        for rel, needed in slices.items():
+            if (self.src / rel).is_file():
+                there = any(needed <= set(run) for run in runs)
+                self.assertEqual(rel in files, not there, rel)
+                if there:
+                    self.assertEqual((self.out / rel).read_bytes(), (self.src / rel).read_bytes())
+
+    def test_every_disc_with_disc_one(self):
+        slices = self.build()
+        for number in range(3, self.last):
+            with self.subTest(number=number):
+                output = self.restore((1, 1), (1, number), out=f"out-{number}")
+                self.check_files(slices, [1, number])
+                self.assertNotIn("falling back", output)
+        self.assertTrue(any(needed == {3} for needed in slices.values()))
+
+    def test_every_disc_with_the_last_disc(self):
+        slices = self.build()
+        self.CATALOG_ON = (1, self.last)
+        for number in range(2, self.last - 1):
+            with self.subTest(number=number):
+                self.restore((1, number), (1, self.last), out=f"out-{number}")
+                self.check_files(slices, [number, self.last])
+
+    def test_several_gaps_without_the_last_disc(self):
+        slices = self.build()
+        self.restore((1, 1), (1, 3), (1, 5))
+        self.check_files(slices, [1, 3, 5])
+        # A further run adds disc 4.
+        self.run_extract((1, 1), (1, 4), catalogs=())
+        self.check_files(slices, [1, 3, 5], [1, 4])
+
+    def test_neither_disc_one_nor_the_last(self):
+        self.build()
+        self.out = self.root / "out"
+        output = self.run_extract((1, 3), first=True)
+        self.assertIn("Disc 1 or the last disc is needed to read it", output)
+        self.assertEqual(self.state(), {})
+        self.assertIn("disc 1 or the last disc missing", self.report_text())
+
+    def report_text(self):
+        return (self.out / MISSING_FILES_NAME).read_text()
+
+    def test_older_dar_restores_up_to_the_first_gap(self):
+        slices = self.build()
+        with mock.patch.object(dar, "installed_version", return_value=(2, 7, 17)):
+            output = self.restore((1, 1), (1, 2), (1, 4))
+        self.assertIn(
+            "Skipping discs without the last disc needs dar 2.8.0 (installed: 2.7.17)", output
+        )
+        self.assertIn("Restoring slices 1-2 by sequential read instead", output)
+        for rel, needed in slices.items():
+            if (self.src / rel).is_file() and needed <= {1, 2}:
+                self.assertEqual((self.out / rel).read_bytes(), (self.src / rel).read_bytes(), rel)
+
+    def test_two_generations_with_disc_one_each(self):
+        first = self.build()
+        for path in sorted((self.src / "z").iterdir()):
+            path.write_bytes(os.urandom(self.FILE))
+        self.add("new", 9)
+        second = self.create(2)
+        self.assertGreaterEqual(self.last, 4)
+        self.restore((1, 1), (1, 3), (2, 1), (2, 3))
+        for rel, needed in second.items():
+            if (self.src / rel).is_file() and needed <= {1, 3}:
+                self.assertEqual((self.out / rel).read_bytes(), (self.src / rel).read_bytes(), rel)
+        for rel, needed in first.items():
+            if (self.src / rel).is_file() and rel not in second and needed <= {1, 3}:
+                self.assertEqual((self.out / rel).read_bytes(), (self.src / rel).read_bytes(), rel)
+
+    def test_embedded_catalog_on_several_discs(self):
+        self.SLICE = 64 * 1024
+        for folder in range(10):
+            path = self.src / f"d{folder}"
+            path.mkdir(parents=True)
+            for i in range(200):
+                (path / f"file-{i:03d}.txt").write_text(f"{folder} {i}\n")
+        slices = self.create()
+        discs = [(1, 2), (1, self.last)]
+        # The catalog at the end of the archive starts on an earlier disc.
+        self.CATALOG_ON = ()
+        self.out = self.root / "out-old"
+        self.run_extract(*discs, catalogs=(), first=True)
+        self.assertEqual(self.state(), {})
+        for stale in self.root.glob("gen1"):
+            stale.rename(self.root / "gen1-old")
+        self.CATALOG_ON = (1, self.last)
+        self.restore(*discs, out="out-new")
+        self.check_files(slices, [2, self.last])
+        self.assertTrue(any(needed == {2} for needed in slices.values()))
+
+    def test_drive_output(self):
+        self.build()
+        self.CATALOG_ON = (1, self.last)
+        needed = "[INFO]  Disc 1 or the last disc is needed to read it"
+        waiting = "[INFO]  Waiting for the next disc... (press 'e' to extract all collected discs)"
+        for middle, end in ((4, 1), (3, self.last)):
+            with self.subTest(end=end):
+                self.out = self.root / f"out-{end}"
+                inputs = [(Path(self.disc(number)), None) for number in (middle, end)]
+                args = argparse.Namespace(
+                    iso=None, device="/dev/sr9", output=str(self.out), workdir=None, catalog=None
+                )
+                output = io.StringIO()
+                with (
+                    mock.patch.object(extract, "resolve_device", side_effect=lambda d: d),
+                    mock.patch.object(extract, "DiscIO") as dio,
+                    mock.patch.object(extract, "prompt_disc") as prompt,
+                    mock.patch.object(extract, "prompt_yn", return_value=True),
+                    mock.patch.object(extract, "read_keypress", side_effect=[None, "e"]),
+                    mock.patch.object(extract, "cbreak_stdin", contextlib.nullcontext),
+                    mock.patch.object(extract.eject_tool, "drive_status", return_value=None),
+                    contextlib.redirect_stdout(output),
+                    self.assertRaises(SystemExit),
+                ):
+                    dio.return_value.device = "/dev/sr9"
+                    dio.return_value.mount.side_effect = inputs
+                    extract.cmd_extract(args)
+                prompt.assert_called_once_with("Insert a disc", "/dev/sr9")
+                lines = [re.sub(r"\x1b\[\d*m", "", x) for x in output.getvalue().splitlines()]
+                self.assertIn(f"[INFO]  Disc {middle}: Gen 1 (A-gen1)", lines)
+                self.assertIn(f"[INFO]  Disc {end}: Gen 1 (A-gen1)", lines)
+                self.assertEqual(lines.count(needed), 1)
+                self.assertEqual(lines[lines.index(needed) + 1], waiting)
+                self.assertEqual(lines.count(waiting), 2)
 
 
 if __name__ == "__main__":

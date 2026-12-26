@@ -76,7 +76,7 @@ def _mount_with_prompt(dio: DiscIO, mount_dir: Path, prompt_msg: str) -> Path | 
             return None
 
 
-def _wait_for_next_disc(dio: DiscIO, mount_dir: Path, target: int) -> Path | None:
+def _wait_for_next_disc(dio: DiscIO, mount_dir: Path) -> Path | None:
     """Poll drive + stdin until a disc is mountable or the user presses 'e'.
 
     Returns the mount path when a disc is detected and mounts cleanly.
@@ -84,7 +84,7 @@ def _wait_for_next_disc(dio: DiscIO, mount_dir: Path, target: int) -> Path | Non
     disc-collection loop and proceed to the extraction phase.
     """
     is_stdout_tty = sys.stdout.isatty()
-    log.info(f"Waiting for disc {target}... (press 'e' to extract all collected discs)")
+    log.info("Waiting for the next disc... (press 'e' to extract all collected discs)")
     if not sys.stdin.isatty():
         log.warn("stdin not a TTY — send 'e' followed by a newline to finish collecting")
 
@@ -126,8 +126,8 @@ def _wait_for_next_disc(dio: DiscIO, mount_dir: Path, target: int) -> Path | Non
 class _DeviceSource:
     """Discs handed to us one at a time through a physical drive.
 
-    Disc 1 waits at the classic press-Enter prompt so the user can read
-    the header first; discs >= 2 auto-detect. The set is open-ended —
+    The first disc waits at the classic press-Enter prompt so the user can
+    read the header first; all further ones auto-detect. The set is open-ended —
     open_next() returns None only when the user pressed 'e'.
     """
 
@@ -157,7 +157,7 @@ class _DeviceSource:
     def open_next(self, target: int) -> Path | None:
         mount_dir = Path(tempfile.mkdtemp(prefix="bd-mount-"))
         if target == 1:
-            mounted = _mount_with_prompt(self.dio, mount_dir, f"Insert disc {target}")
+            mounted = _mount_with_prompt(self.dio, mount_dir, "Insert a disc")
             if mounted is None:
                 # User gave up on mounting the very first disc — nothing
                 # was collected, so this is a failure, not a clean stop.
@@ -165,14 +165,12 @@ class _DeviceSource:
                 sys.exit(1)
         else:
             # None here = 'e' pressed → done collecting.
-            mounted = _wait_for_next_disc(self.dio, mount_dir, target)
+            mounted = _wait_for_next_disc(self.dio, mount_dir)
         return self._remember(mount_dir, mounted)
 
-    def reopen_current(self, disc_num: int) -> Path | None:
+    def reopen_current(self, disc: str) -> Path | None:
         mount_dir = Path(tempfile.mkdtemp(prefix="bd-mount-"))
-        mounted = _mount_with_prompt(
-            self.dio, mount_dir, f"Re-insert disc {disc_num} for par2 repair"
-        )
+        mounted = _mount_with_prompt(self.dio, mount_dir, f"Re-insert disc {disc} for par2 repair")
         return self._remember(mount_dir, mounted)
 
     def close_current(self):
@@ -234,7 +232,7 @@ class _IsoSource:
         log.info(f"Input {self._cursor}/{len(self._isos)}: {iso.name}")
         return self._mount(iso)
 
-    def reopen_current(self, disc_num: int) -> Path | None:
+    def reopen_current(self, disc: str) -> Path | None:
         assert self._current is not None
         log.info(f"Re-mounting {self._current.name} for par2 repair")
         return self._mount(self._current)
@@ -285,6 +283,11 @@ def _resolve_iso_paths(raw_paths: list[str]) -> list[Path]:
                 seen.add(key)
                 resolved.append(iso)
     return resolved
+
+
+def _disc_number(archive: DiscArchive) -> str:
+    """Number of the disc within its archive, which is that of its slice."""
+    return ", ".join(map(str, _staged_slice_numbers(archive.directory, archive.basename)))
 
 
 def _copy_disc_data(
@@ -400,10 +403,11 @@ class _GenPlan:
     `slice_numbers` is what actually made it into staging. A set that
     starts at 1 without gaps can be read sequentially (dar's tape mode,
     independent of the catalog); anything else needs random access,
-    which restores from any subset of slices that includes the last one
-    — that is what makes single-disc restores possible. Random access
-    reads the isolated catalog when `catalog_base` is set, otherwise the
-    catalog at the end of the archive, which can span several slices.
+    which restores from any subset of slices that includes the last one,
+    or the first one with `force_first_slice` — that is what makes
+    single-disc restores possible. Random access reads the isolated
+    catalog when `catalog_base` is set, otherwise the catalog at the end
+    of the archive, which can span several slices.
     """
 
     generation: int
@@ -411,6 +415,8 @@ class _GenPlan:
     catalog_base: Path | None
     slice_numbers: list[int]
     sequential: bool
+    has_last_slice: bool = True
+    force_first_slice: bool = False
 
     @property
     def gaps(self) -> list[int]:
@@ -424,7 +430,7 @@ class _GenPlan:
     @property
     def fallback_sequential(self) -> bool:
         """Random access fails as a whole when dar cannot open the
-        archive: the last slice is absent, or a slice holding the
+        archive: the slice with the layout is absent, or one holding the
         archive's own catalog. With slice 1 staged, sequential read
         still restores everything before the first gap."""
         return not self.sequential and 1 in self.slice_numbers
@@ -490,7 +496,16 @@ def _plan_generation(
     # else uses random access, with the archive's own catalog when no
     # isolated one is available.
     contiguous = nums == list(range(1, len(nums) + 1))
-    return _GenPlan(gen, basename, catalog_base, nums, contiguous)
+    if contiguous or dar.has_last_slice(staging / basename):
+        return _GenPlan(gen, basename, catalog_base, nums, contiguous)
+    # dar reads the slice layout from the first slice instead, but only
+    # together with an isolated catalog.
+    force_first = (
+        1 in nums
+        and catalog_base is not None
+        and dar.installed_version() >= dar.FORCE_FIRST_SLICE_VERSION
+    )
+    return _GenPlan(gen, basename, catalog_base, nums, False, False, force_first)
 
 
 def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path, ask: bool) -> bool:
@@ -510,31 +525,48 @@ def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path, ask: bool) 
             f"(staged: {plan.slice_numbers})."
         )
         # A gap always means random access (see _plan_generation).
-        if plan.catalog_base is not None:
+        if not plan.has_last_slice and not plan.force_first_slice:
+            if 1 not in plan.slice_numbers:
+                log.info("  Disc 1 or the last disc is needed to read it.")
+            elif plan.catalog_base is None:
+                log.info(
+                    "  Skipping discs without the last disc needs the isolated catalog; "
+                    "pass it via --catalog."
+                )
+            else:
+                needed, installed = (
+                    ".".join(map(str, version))
+                    for version in (dar.FORCE_FIRST_SLICE_VERSION, dar.installed_version())
+                )
+                log.info(
+                    f"  Skipping discs without the last disc needs dar {needed} "
+                    f"(installed: {installed})."
+                )
+            if plan.fallback_sequential:
+                log.info(f"  Restoring slices 1-{plan.gaps[0] - 1} by sequential read instead.")
+            else:
+                log.info("  Nothing can be restored.")
+        elif plan.catalog_base is not None:
             log.info(
                 "  Restoring the files stored on the supplied slices with the isolated "
-                "catalog. This needs the LAST disc of the set (it carries the slice "
-                f"layout). The rest is listed in {MISSING_FILES_NAME}."
+                f"catalog. The rest is listed in {MISSING_FILES_NAME}."
             )
         else:
             log.info(
                 "  Restoring the files stored on the supplied slices with the catalog "
-                "at the end of the archive. This needs the LAST disc of the set and "
-                "every disc holding part of that catalog. The rest is listed in "
-                f"{MISSING_FILES_NAME}."
+                "at the end of the archive. This needs every disc holding part of that "
+                f"catalog. The rest is listed in {MISSING_FILES_NAME}."
             )
-        if plan.fallback_sequential:
-            log.info(
-                f"  If dar cannot open the archive this way, extract falls back to "
-                f"sequential read of slices 1-{plan.gaps[0] - 1}."
-            )
-        elif plan.catalog_base is not None:
-            log.info("  If dar cannot open the archive this way, nothing can be restored.")
-        else:
-            log.info(
-                "  If dar cannot open the archive this way, nothing can be restored; "
-                "pass the isolated catalog via --catalog."
-            )
+            if plan.fallback_sequential:
+                log.info(
+                    f"  If dar cannot open the archive this way, extract falls back to "
+                    f"sequential read of slices 1-{plan.gaps[0] - 1}."
+                )
+            else:
+                log.info(
+                    "  If dar cannot open the archive this way, nothing can be restored; "
+                    "pass the isolated catalog via --catalog."
+                )
 
     if ask and not prompt_yn("Restore from the incomplete slice set?", default_yes=False):
         log.info(f"Slices remain in: {staging}")
@@ -565,6 +597,7 @@ def _extract_generation(
         catalog_base=plan.catalog_base,
         overwrite=True,
         sequential=plan.sequential,
+        force_first_slice=plan.force_first_slice,
         **selection,
     )
     if res.missing_slice is None or not plan.fallback_sequential:
@@ -1222,11 +1255,14 @@ def cmd_extract(args):
             # ── 2. Copy data (no par2) ────────────────────────────────────
             # A packed disc can hold several generations of this chain
             # (e.g. gen1's last disc + gen2's first disc) — stage each.
+            # It is disc 1 of the newest.
             staged: list[tuple[DiscArchive, list[Path]]] = []
+            disc = _disc_number(max(matching, key=lambda a: a.generation))
             for arc in matching:
-                log.info(f"Disc {target}: Gen {arc.generation} ({arc.basename})")
+                number = _disc_number(arc)
+                log.info(f"Disc {number}: Gen {arc.generation} ({arc.basename})")
                 gen_basenames.setdefault(arc.generation, arc.basename)
-                log.info(f"Copying disc {disc_num} ({arc.basename})...")
+                log.info(f"Copying disc {number} ({arc.basename})...")
                 copied = _copy_disc_data(
                     arc.directory,
                     arc.basename,
@@ -1246,7 +1282,7 @@ def cmd_extract(args):
                     catalogs_verified[arc.generation] = True
 
         # ── 4. Verify slices on staging via sha512 ───────────────────────
-        log.info(f"Verifying disc {disc_num} slices on staging...")
+        log.info(f"Verifying disc {disc} slices on staging...")
         failed: list[tuple[Path, DiscArchive]] = []
         n_copied = 0
         for arc, copied in staged:
@@ -1262,7 +1298,7 @@ def cmd_extract(args):
 
         # ── 5. Damage path: re-mount disc, fetch par2, repair ────────────
         if failed:
-            mounted = source.reopen_current(disc_num)
+            mounted = source.reopen_current(disc)
             if mounted is None:
                 sys.exit(1)
             try:
@@ -1285,6 +1321,13 @@ def cmd_extract(args):
         # Report current chain collection state.
         gens_collected = sorted(gen_basenames)
         log.info(f"Chain so far: Gen {gens_collected} ({disc_num} disc(s) total)")
+        if isinstance(source, _DeviceSource):
+            for gen, basename in sorted(gen_basenames.items()):
+                if 1 in _staged_slice_numbers(staging, basename):
+                    continue
+                if not dar.has_last_slice(staging / basename):
+                    text = "Disc 1 or the last disc is needed to read it"
+                    log.info(text if len(gen_basenames) == 1 else f"Gen {gen}: {text}")
 
     if chain_name is None:
         log.error(f"No {source.item_label.lower()}s processed")
@@ -1368,15 +1411,15 @@ def cmd_extract(args):
             marker = previous
             marker.write(output_dir)
         if res.missing_slice == dar.LAST_SLICE:
-            # Random access could not even open the archive: the final
-            # slice carries the slice layout, so it is never optional.
+            # Random access could not even open the archive: the slice
+            # layout is only on the first and the final slice.
             log.error(
-                f"Gen {gen}: the last disc of the set was not supplied — dar needs "
-                f"it to open the archive, so nothing could be restored from the "
-                f"supplied disc(s)."
+                f"Gen {gen}: neither disc 1 nor the last disc was supplied — dar needs "
+                f"one of them to open the archive, so nothing could be restored from "
+                f"the supplied disc(s)."
             )
-            log.info("  Re-run with the last disc of this generation included.")
-            stopped.append(f"Gen {gen}: not restored — last disc of the set missing")
+            log.info("  Re-run with disc 1 or the last disc of this generation included.")
+            stopped.append(f"Gen {gen}: not restored — disc 1 or the last disc missing")
         elif res.missing_slice is not None and not sequential:
             # Random access aborts on a missing slice only while reading
             # the archive's own catalog, which can span several slices.
@@ -1495,7 +1538,7 @@ def cmd_extract(args):
             lines.append("# Sequential read cannot skip a gap: everything stored past the")
             lines.append("# named slice is missing. A generation marked 'not restored' could")
             lines.append("# not be opened at all. Supplying the named disc, or the generation's")
-            lines.append("# catalog via --catalog together with the LAST disc of the set, lets")
+            lines.append("# catalog via --catalog together with disc 1 or the last disc, lets")
             lines.append("# dar reach the files on the discs you do have.")
             lines.append("")
         if all_skipped:

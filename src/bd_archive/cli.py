@@ -431,10 +431,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         help="Isolated catalog file(s) of the chain, e.g. the "
         "<name>-gen<N>-catalog.0001.dar that create persists in its "
-        "output directory. Used when restoring from a partial disc set "
-        "without disc 1 (which carries the catalog); without it, the "
-        "catalog at the end of the archive is used, which needs every "
-        "disc holding part of it. One file per generation.",
+        "output directory. Skipping missing discs needs disc 1 (with dar "
+        "2.8.0 or later) or the last disc, and a catalog. Disc 1 carries it, "
+        "and so does the last disc of newer archives. Without it, the "
+        "catalog at the end of the archive is used, which needs the last "
+        "disc and every other one holding part of it. One file per generation.",
     )
 
     return p

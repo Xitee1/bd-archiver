@@ -58,6 +58,9 @@ _MISSING_LAST_RE = re.compile(r"The last file of the set is not present")
 # not know it either — that is the point).
 LAST_SLICE = "the last slice of the set"
 
+# First version with --alter=force-first-slice.
+FORCE_FIRST_SLICE_VERSION = (2, 8, 0)
+
 # dar's -P masks are glob patterns, not literal paths: an unescaped
 # "photos/[2024] trip/x.jpg" would exclude a *different* file matching
 # the bracket expression and keep the intended one. Wrapping each glob
@@ -254,6 +257,27 @@ def list_entries(base: Path, sequential: bool = False) -> tuple[dict[str, Catalo
     return entries, r.returncode == 0
 
 
+def installed_version() -> tuple[int, ...]:
+    r = run(["dar", "-V"], capture=True, check=True)
+    m = re.search(r"dar version (\d+(?:\.\d+)*)", r.stdout)
+    return tuple(int(part) for part in m[1].split(".")) if m else (0,)
+
+
+def has_last_slice(base_path: Path) -> bool:
+    """True if the archive's last slice is among the supplied ones. Reads
+    only the archive header; for the new session see extract()."""
+    r = subprocess.run(
+        ["dar", "-l", str(base_path), "-Q", "-aheader"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    return _MISSING_LAST_RE.search(r.stdout) is None
+
+
 def isolate_catalog(base_path: Path):
     """Isolate the catalog into a separate dar archive with sha512 hashes."""
     run(
@@ -430,6 +454,7 @@ def extract(
     catalog_base: Path | None = None,
     overwrite: bool = False,
     sequential: bool = True,
+    force_first_slice: bool = False,
     only: Path | None = None,
     skip: Path | None = None,
     on_restoring: Callable[[str], None] | None = None,
@@ -457,13 +482,15 @@ def extract(
       (exit 4, `missing_slice` set) with whatever came before restored.
     * False — random-access mode, which needs a catalog (`catalog_base`
       or the one at the end of the last slice) plus the archive's final
-      slice, whose trailer holds the slice layout. In exchange it
+      slice, whose trailer holds the slice layout. With
+      `force_first_slice` and a `catalog_base`, the first slice takes
+      its place (FORCE_FIRST_SLICE_VERSION). In exchange it
       restores from any subset of the remaining slices, reporting each
       unreachable file in `skipped` (dar leaves those behind as 0-byte
       placeholders). Folders are created first (see _create_folders);
       those whose attributes are on an absent slice are in
-      `bare_folders`. Without the final slice dar refuses to open the
-      archive at all and `missing_slice` comes back as LAST_SLICE.
+      `bare_folders`. Without the slice it needs, dar refuses to open
+      the archive at all and `missing_slice` comes back as LAST_SLICE.
 
     Set overwrite=True to make dar replace existing files without
     prompting (`-wa`). Required when extracting an incremental on
@@ -494,6 +521,8 @@ def extract(
     if sequential:
         return _run_extract([*cmd, "-O"], on_restoring=on_restoring)[0]
 
+    if force_first_slice:
+        cmd.append("-affs")
     bare_folders = _create_folders(cmd)
     result, _ = _run_extract([*cmd, "-O", *_KEEP_FOLDER_ATTRIBUTES], on_restoring=on_restoring)
     result.bare_folders = bare_folders
