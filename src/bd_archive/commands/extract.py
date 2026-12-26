@@ -15,7 +15,13 @@ from bd_archive.archive.dar_archive import (
     parse_dar_filename,
     slice_number,
 )
-from bd_archive.archive.disc import DiscIO, LoopMountError, loop_mounted
+from bd_archive.archive.disc import (
+    DiscIO,
+    LoopMountError,
+    UnmountError,
+    log_mount_error,
+    loop_mounted,
+)
 from bd_archive.archive.raw import RawDisc, find_raw_disc
 from bd_archive.commands.extract_raw import extract_raw
 from bd_archive.constants import (
@@ -61,9 +67,7 @@ def _mount_with_prompt(dio: DiscIO, mount_dir: Path, prompt_msg: str) -> Path | 
         mounted, mount_err = dio.mount(mount_dir)
         if mounted is not None:
             return mounted
-        log.error("Could not mount disc")
-        if mount_err:
-            log.error(f"  {mount_err}")
+        log_mount_error("Could not mount disc", mount_err)
         if not prompt_yn("Retry?"):
             return None
 
@@ -81,6 +85,7 @@ def _wait_for_next_disc(dio: DiscIO, mount_dir: Path, target: int) -> Path | Non
         log.warn("stdin not a TTY — send 'e' followed by a newline to finish collecting")
 
     frame = 0
+    last_error = None
     try:
         with cbreak_stdin():
             while True:
@@ -98,9 +103,16 @@ def _wait_for_next_disc(dio: DiscIO, mount_dir: Path, target: int) -> Path | Non
                 # so the wait can still complete.
                 status = eject_tool.drive_status(dio.device)
                 if status == eject_tool.CDS_DISC_OK or status is None:
-                    mounted, _err = dio.mount(mount_dir)
+                    if is_stdout_tty:
+                        sys.stdout.write("\r\033[K")
+                    mounted, err = dio.mount(mount_dir)
                     if mounted is not None:
                         return mounted
+                    if isinstance(err, UnmountError) and err != last_error:
+                        log_mount_error("Could not mount disc", err)
+                    last_error = err
+                else:
+                    last_error = None
     finally:
         if is_stdout_tty:
             sys.stdout.write("\r\033[K")

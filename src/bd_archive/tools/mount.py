@@ -1,6 +1,28 @@
+import os
+import re
+import stat
 from pathlib import Path
 
 from bd_archive.shell.runner import run
+
+
+def mountpoint(device: str) -> str | None:
+    """Match the block device number in Linux mountinfo, regardless of aliases."""
+    try:
+        info = Path(device).stat()
+        if not stat.S_ISBLK(info.st_mode):
+            return None
+        number = f"{os.major(info.st_rdev)}:{os.minor(info.st_rdev)}"
+        with Path("/proc/self/mountinfo").open(errors="surrogateescape") as mounts:
+            for line in mounts:
+                fields = line.split(" ", 5)
+                if len(fields) == 6 and fields[2] == number:
+                    # The kernel escapes whitespace and backslashes as octal.
+                    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+    except OSError:
+        # Leave diagnostics for an inaccessible device to the mount tools.
+        return None
+    return None
 
 
 def mount(device: str, mount_dir: Path, readonly: bool = True) -> tuple[bool, str]:

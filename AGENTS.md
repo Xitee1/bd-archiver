@@ -131,6 +131,15 @@ The error names the conflicting relative paths before archive/recovery creation.
   replaced. Verify and eject use the drive where the disc was found.
   `--no-close-tray` suppresses `eject -t` on the burner and is rejected with
   `--no-verify`. Behavior does not depend on the number of drives.
+- For drive input, `DiscIO.mount` checks `/proc/self/mountinfo` by block device
+  number. If the selected disc is mounted, `extract`, `verify` and the post-burn
+  check first unmount it with `udisksctl` without prompting. On failure,
+  `log_mount_error` reports the mount point and checks the UDisks error name.
+  For `DeviceBusy`, `lsof +f` looks up open files and working directories on
+  that filesystem with a two-second timeout. The message lists each program
+  once, excluding the current PID. Authorization failures get a permission
+  message. Other failures show the original diagnostic. Folder inputs and ISO
+  loop mounts skip this check.
 - `extract -i/--input` accepts individual raw or DAR folders, project folders
   or ISO files (`--iso` remains an alias). Only ISO inputs need `udisksctl`.
   `--pack-with` likewise accepts an individual DAR folder or ISO.
@@ -227,7 +236,7 @@ src/bd_archive/
 │   ├── eject.py        # eject + close_tray + drive_status (CDROM ioctl, CDS_* constants)
 │   ├── mediainfo.py    # detect_disc_capacity (Free Blocks for write-once, Track Size for rewritables; assumes growisofs spare=none — no format → no OSA)
 │   ├── optical.py      # list_drives + resolve_device (sysfs sr* enum, interactive picker)
-│   └── lsof.py         # find_device_holders (optional — no-op if lsof absent)
+│   └── lsof.py         # find_device_holders, find_mount_users (optional)
 ├── archive/            # domain logic over tools/
 │   ├── checksums.py    # sha512 verify (verify_slice per-file, used by extract on staging)
 │   ├── config.py       # ArchiveConfig (incl. generation, dar_name), write_readme

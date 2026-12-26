@@ -30,15 +30,25 @@ def mount(device: str) -> tuple[str | None, str]:
     return m.group(1), ""
 
 
-def unmount(device: str) -> bool:
-    return (
-        run(
+def unmount(device: str) -> str | None:
+    """Return the original diagnostic on failure, or None on success."""
+    try:
+        result = run(
             ["udisksctl", "unmount", "-b", device, "--no-user-interaction"],
             capture=True,
             check=False,
-        ).returncode
-        == 0
-    )
+        )
+    except OSError as exc:
+        return str(exc)
+    if result.returncode == 0:
+        return None
+    return (result.stderr or result.stdout or f"udisksctl exited {result.returncode}").strip()
+
+
+def error_name(message: str) -> str | None:
+    """Read the UDisks D-Bus error name independently of the translated text."""
+    match = re.search(r"\borg\.freedesktop\.UDisks2\.Error\.(\w+)(?=:|\s|$)", message)
+    return match[1] if match else None
 
 
 def loop_setup(iso_path: str) -> tuple[bool, str | None, str]:

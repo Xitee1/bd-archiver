@@ -3,7 +3,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from bd_archive.archive.disc import DiscIO, LoopMountError, loop_mounted
+from bd_archive.archive.disc import DiscIO, LoopMountError, log_mount_error, loop_mounted
 from bd_archive.archive.verify import verify_disc
 from bd_archive.shell.deps import check_deps
 from bd_archive.tools.optical import resolve_device
@@ -31,9 +31,7 @@ def cmd_verify(args):
         mount_dir = Path(tempfile.mkdtemp(prefix="bd-verify-"))
         mounted, mount_err = dio.mount(mount_dir)
         if mounted is None:
-            log.error(f"Could not mount {target}")
-            if mount_err:
-                log.error(f"  {mount_err}")
+            log_mount_error(f"Could not mount {target}", mount_err)
             mount_dir.rmdir()
             sys.exit(1)
         try:

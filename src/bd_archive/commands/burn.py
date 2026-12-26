@@ -11,6 +11,7 @@ from bd_archive.archive.disc import (
     drives_with_label,
     find_sg_device,
     iso_volume_label,
+    log_mount_error,
     prepare_disc_capacity,
     wait_for_burned_disc,
 )
@@ -302,9 +303,7 @@ def _burn_one_disc(
             try:
                 mounted, mount_err = verify_dio.mount_with_retry(mount_dir)
                 if mounted is None:
-                    log.error("Could not mount disc for verification")
-                    if mount_err:
-                        log.error(f"  {mount_err}")
+                    log_mount_error("Could not mount disc for verification", mount_err)
                 else:
                     try:
                         result = verify_disc(mounted, f"Disc {i} (post-burn)", quiet=True)
