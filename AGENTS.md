@@ -118,9 +118,12 @@ The error names the conflicting relative paths before archive/recovery creation.
   is not updated), and stream the filesystem through growisofs with the same options/backend.
   Unknown capacity stops folder burns unless `--skip-fit-check` was explicit.
   ISO behavior, post-burn verification and two-press SIGINT handling remain.
-- The post-burn check shows repairable damage. Within `--max-damage PERCENT`
-  (default 10), `burn` keeps the disc and continues without asking. Above the
-  limit it asks `Keep this disc? (k = keep, r = retry verification, q = cancel)`
+- The post-burn check shows the same block counts and damage as `verify`.
+  Within `--max-damage PERCENT` (default 10), `burn` keeps the disc and continues
+  without asking. Above the limit it reports
+  `Verification FAILED with damage above the 10% limit`
+  (using the selected limit). For repairable damage it then asks
+  `Keep this disc? (k = keep, r = retry verification, q = cancel)`
   with no default. The final summary names discs kept with damage either way.
   Unrepairable damage stays a failed burn.
 - After burning, `archive/disc.py:wait_for_burned_disc` finds the burned disc by its
@@ -214,7 +217,24 @@ External binaries required at runtime, enforced per-subcommand via `check_deps()
 
 `create -r 0` and `create -r none` skip PAR2 generation and its dependency in both modes, retaining SHA-512 checksums. The omitted-option default is 5% in both modes (set in `cmd_create`); `-r` is exact and the rest of each disc stays free. `--fill-recovery` (both modes) additionally fills each disc's free space with PAR2, skipped with a `fill_skipped_message` notice when it would add less than 0.5% of the disc's data (`share.fill_worthwhile`, `FILL_MIN_PERMILLE`). `-r 0 --fill-recovery` fills only free space; `-r none --fill-recovery` is rejected. Raw fills via `_plan_auto_recovery` (sparse placeholders measured with mkisofs, at least the `-r` blocks). DAR uses one rule for every slice, inside the `-E` hook right after the slice is written: `sizing.dar_recovery_bytes(actual slice size, slice_available(...), minimum, fill)` with `dar_fill_layout` counting 68-byte packet headers; the hook gets the per-disc budget through `BD_ARCHIVE_SLICE_AVAILABLE`/`BD_ARCHIVE_FIRST_SLICE_AVAILABLE`, so PAR2 is still computed once per slice from the page cache. The slice-sizing reserve (catalog estimate + `PAR2_AND_MISC_OVERHEAD`) stays unused; the final fit check remains the gate. `-r` accepts a whole percentage or a fixed size per disc (`500M`, `2G`); `archive/share.py` parses `-r` and `--max-free` alike, and DAR slices get fixed sizes through explicit PAR2 block counts in `_par2_helper`.
 
-`verify` exits with 0 for intact data or repairable damage within the limit, 1 for repairable damage above the limit and 2 for BROKEN. `--max-damage` takes a whole percentage from 0 to 100. It defaults to 10 for drives and 0 for folders and ISO files, which can still be replaced before burning. Without PAR2, it falls back to SHA-512. Missing, empty or malformed checksums and missing or damaged payloads are BROKEN (exit 2): "nothing verifiable" must not pass, e.g. when the wrong disc is mounted. SHA-512 cannot repair data. `extract` exits with `1` for damaged raw files, DAR corruption (`corrupted-files.txt`) or missing DAR content (`missing-files.txt`, see partial restores below). A clean restore exits with `0`.
+`verify` exits with 0 for intact data or repairable damage within the limit,
+1 for repairable damage above the limit and 2 for unrepairable damage or a
+failed check. `--max-damage` takes a whole percentage from 0 to 100. It defaults
+to 10 for drives and 0 for folders and ISO files, which can still be replaced
+before burning. Each checked PAR2 set shows `Recovery blocks needed` out of the
+readable blocks, even for an intact set. If any blocks were lost, `Recovery
+blocks lost` comes first and uses the original count. SHA-512 checks show
+`No recovery data` instead. For damaged files, `Repair possible: yes` or
+`Repair possible: no` precedes the verdict. The verdict names the limit only
+when PAR2 damage alone decides the result. A failed SHA-512 or PAR2 check ends
+with `Verification FAILED`.
+
+Without PAR2, missing, empty or malformed checksums and missing or damaged
+payloads are BROKEN (exit 2). A disc with nothing to verify must fail too,
+for example when the wrong disc is mounted. SHA-512 cannot repair data.
+`extract` exits with `1` for damaged raw files, DAR corruption
+(`corrupted-files.txt`) or missing DAR content (`missing-files.txt`, see partial
+restores below). A clean restore exits with `0`.
 
 ## Package layout
 
@@ -252,7 +272,7 @@ src/bd_archive/
 │   ├── source_scan.py  # SourceScan + scan_source; SourceFile + list_source_files (auto-defer pool); scan_delta_bytes (incremental preview)
 │   ├── disc_reader.py  # DiscReader/DiscFile: read past unreadable areas, zeros + recorded ranges, bounded failing reads
 │   ├── par2_check.py   # check_par2(): PAR2 packet parser + block check → Par2Report (needed/available blocks, spots)
-│   └── verify.py       # verify_disc(), log_damage()
+│   └── verify.py       # verify_disc(), _log_par2()
 └── commands/           # one file per subcommand
     ├── create.py       # dispatch; DAR creation
     ├── create_raw.py   # raw planning preview, disc build, source cleanup prompt

@@ -390,7 +390,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Check a disc, directory or ISO with PAR2 or SHA-512",
         description="Check raw or DAR data without modifying it, reading past unreadable areas. "
         "Uses SHA-512 checksums when PAR2 is absent. "
-        "Exit codes: 0 = intact or within the limit, 1 = repairable above the limit, 2 = broken.",
+        "A disc can fail verification even if its files can be repaired. "
+        "Exit codes: 0 = intact or within the limit, 1 = failed but repairable above the limit, "
+        "2 = broken.",
     )
     ve.add_argument(
         "target",

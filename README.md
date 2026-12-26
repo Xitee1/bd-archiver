@@ -43,10 +43,12 @@ cancel. This prompt also appears with `create -y` and `burn --skip-fit-check`.
 
 SHA-512 checksums help detect damaged data, while optional PAR2 recovery can
 reconstruct missing or corrupted bytes within its recovery limits. Verification
-reads past unreadable places and reports damage. By default, `verify` and `burn`
+reads past unreadable places and reports whether damaged files can be repaired.
+The final verdict says whether the disc passed. By default, `verify` and `burn`
 pass a disc in a drive if repairable damage uses at most 10% of each PAR2 set's
-recovery blocks, including lost blocks. Above that limit, `burn` asks whether to
-keep the disc. Use `--max-damage PERCENT` (0–100) to change the limit. Set it to
+recovery blocks, including lost blocks. Above that limit, verification fails.
+If repair is possible, `burn` asks whether to keep the disc.
+Use `--max-damage PERCENT` (0–100) to change the limit. Set it to
 0 to require an intact disc, the default for `verify` on folders and ISO files.
 `extract` copies raw discs as well as DAR archives and repairs
 damage automatically. The

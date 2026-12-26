@@ -27,22 +27,32 @@ def _within_limit(report: Par2Report, max_damage: int) -> bool:
     return used * 100 <= max_damage * report.recovery_blocks
 
 
-def log_damage(report: Par2Report) -> None:
-    """Show how much is damaged and how much of the recovery data a repair needs."""
-    damage = count_text(report.spots, "damaged spot")
-    if report.unreadable_bytes:
-        damage += f" ({human_bytes(report.unreadable_bytes)} unreadable)"
-    if not report.damaged:
-        log.warn(f"{damage} in the recovery data, all files intact")
-        return
-    if report.result == VerifyResult.REPAIRABLE:
-        log.warn(f"{damage}, repair possible")
-    else:
-        log.error(f"{damage}, repair NOT possible")
-    blocks = f"Recovery blocks needed: {report.needed} of {report.available}"
-    if report.available:
-        blocks += f" ({math.ceil(report.needed * 100 / report.available)}%)"
+def _log_blocks(kind: str, count: int, total: int) -> None:
+    blocks = f"Recovery blocks {kind}: {count} of {total}"
+    if total:
+        blocks += f" ({math.ceil(count * 100 / total)}%)"
     log.info(blocks)
+
+
+def _log_par2(report: Par2Report, post_burn: bool) -> None:
+    """Report one set's damage and repair needs independently of the disc verdict."""
+    if report.spots:
+        damage = count_text(report.spots, "damaged spot")
+        if report.unreadable_bytes:
+            damage += f" ({human_bytes(report.unreadable_bytes)} unreadable)"
+        if not report.damaged:
+            damage += " in the recovery data, all files intact"
+        log.warn(damage)
+    elif not post_burn:
+        log.ok("PAR2: data intact")
+
+    lost = report.recovery_blocks - report.available
+    if lost > 0:
+        _log_blocks("lost", lost, report.recovery_blocks)
+    _log_blocks("needed", report.needed, report.available)
+    if report.damaged:
+        possible = "yes" if report.result == VerifyResult.REPAIRABLE else "no"
+        log.info(f"Repair possible: {possible}")
 
 
 def verify_disc(
@@ -100,6 +110,7 @@ def verify_disc(
         log.error("No PAR2 files or SHA-512 checksums found — nothing could be verified")
         return DiscVerification(VerifyResult.BROKEN)
 
+    check_failed = False
     worst = VerifyResult.OK
     within_limit = True
     for par2_index in par2_indices:
@@ -109,13 +120,11 @@ def verify_disc(
             report = check_par2(par2_index, disc_path if raw else par2_index.parent)
         except (OSError, ValueError) as exc:
             log.error(f"PAR2 verification failed: {exc}")
-            worst = VerifyResult.BROKEN
+            check_failed = True
             continue
+        _log_par2(report, post_burn)
         if report.result != VerifyResult.OK:
-            log_damage(report)
             within_limit = within_limit and _within_limit(report, max_damage)
-        elif not post_burn:
-            log.ok("PAR2: data intact")
         worst = max(worst, report.result, key=lambda result: result.value)
 
     for manifest, (base_dir, expected_files) in manifests.items():
@@ -125,22 +134,25 @@ def verify_disc(
             verify_manifest(manifest, base_dir, expected_files=expected_files)
         except (OSError, ValueError) as exc:
             log.error(f"SHA-512 verification failed: {exc}")
-            worst = VerifyResult.BROKEN
+            log.info("No recovery data")
+            log.info("Repair possible: no")
+            check_failed = True
         else:
             if not post_burn:
                 log.ok("SHA-512: data intact")
+            log.info("No recovery data")
 
+    if check_failed:
+        log.error("Verification FAILED")
+        return DiscVerification(VerifyResult.BROKEN)
     if worst == VerifyResult.OK:
         if not post_burn:
             log.ok("Verification passed")
-    elif worst == VerifyResult.REPAIRABLE:
-        if within_limit:
-            action = "Disc kept" if post_burn else "Verification passed"
-            log.ok(f"{action} with damage within the {max_damage}% limit")
-            return DiscVerification(VerifyResult.OK, accepted_damage=True)
-        if not post_burn:
-            log.warn("Verification found repairable damage")
+    elif worst == VerifyResult.REPAIRABLE and within_limit:
+        action = "Disc kept" if post_burn else "Verification passed"
+        log.ok(f"{action} with damage within the {max_damage}% limit")
+        return DiscVerification(VerifyResult.OK, accepted_damage=True)
     else:
-        log.error("Verification FAILED")
+        log.error(f"Verification FAILED with damage above the {max_damage}% limit")
 
     return DiscVerification(worst)

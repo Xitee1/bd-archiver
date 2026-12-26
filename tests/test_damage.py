@@ -209,15 +209,104 @@ class DamagedDiscTests(TemporaryTests):
             4, 3, VerifyResult.REPAIRABLE, big=[(0, 1), (500_000, 600_000)], other=[(1000, 1001)]
         )
 
-    def test_exit_status_and_compact_report(self):
-        check, _ = quiet(verify_disc, self.disc)
-        self.assertEqual(check.result, VerifyResult.OK)
-        with read_errors({self.big: [(210_000, 210_001)]}):
-            check, output = quiet(verify_disc, self.disc, post_burn=True)
-        self.assertEqual(check.result, VerifyResult.REPAIRABLE)
-        self.assertIn("[WARN]  Media/Films/big.bin - unreadable (Input/output error)\n", output)
-        self.assertIn("[WARN]  1 damaged spot (64.0 KiB unreadable), repair possible\n", output)
-        self.assertIn("[INFO]  Recovery blocks needed: 1 of 5 (20%)\n", output)
+    def check_output(self, errors, limit, result, details, verdict, burn_verdict=None):
+        for post_burn in (False, True):
+            with self.subTest(post_burn=post_burn, limit=limit), read_errors(errors):
+                check, output = quiet(
+                    verify_disc, self.disc, "sample", max_damage=limit, post_burn=post_burn
+                )
+                self.assertEqual(check.result, result)
+                if post_burn:
+                    expected = details + (verdict if burn_verdict is None else burn_verdict)
+                else:
+                    expected = (
+                        "\n── Verifying: sample ──\n"
+                        "[INFO]  PAR2 check: .bd-archive/recovery.par2\n" + details + verdict
+                    )
+                self.assertEqual(self.normalized(output), expected)
+
+    def test_intact_disc_output(self):
+        self.check_output(
+            {},
+            10,
+            VerifyResult.OK,
+            "Loading: 100.0%  |  <rate>\nScanning: 100.0%  |  <rate>\n",
+            "[  OK]  PAR2: data intact\n"
+            "[INFO]  Recovery blocks needed: 0 of 5 (0%)\n"
+            "[  OK]  Verification passed\n",
+            "[INFO]  Recovery blocks needed: 0 of 5 (0%)\n",
+        )
+
+    def test_repairable_damage_output_within_and_above_limit(self):
+        errors = {self.big: [(210_000, 210_001)]}
+        details = (
+            "Loading: 100.0%  |  <rate>\n"
+            "[WARN]  Media/Films/big.bin - unreadable (Input/output error)\n"
+            "Scanning: 100.0%  |  <rate>\n"
+            "[WARN]  1 damaged spot (64.0 KiB unreadable)\n"
+            "[INFO]  Recovery blocks needed: 1 of 5 (20%)\n"
+            "[INFO]  Repair possible: yes\n"
+        )
+        self.check_output(
+            errors,
+            20,
+            VerifyResult.OK,
+            details,
+            "[  OK]  Verification passed with damage within the 20% limit\n",
+            "[  OK]  Disc kept with damage within the 20% limit\n",
+        )
+        self.check_output(
+            errors,
+            0,
+            VerifyResult.REPAIRABLE,
+            details,
+            "[ ERR]  Verification FAILED with damage above the 0% limit\n",
+        )
+
+    def test_unrepairable_damage_output(self):
+        self.check_output(
+            {self.big: [(0, 5 * BLOCK)]},
+            10,
+            VerifyResult.BROKEN,
+            "Loading: 100.0%  |  <rate>\n"
+            "[WARN]  Media/Films/big.bin - unreadable (Input/output error)\n"
+            "Scanning: 100.0%  |  <rate>\n"
+            "[WARN]  1 damaged spot (512.0 KiB unreadable)\n"
+            "[INFO]  Recovery blocks needed: 6 of 5 (120%)\n"
+            "[INFO]  Repair possible: no\n",
+            "[ ERR]  Verification FAILED with damage above the 10% limit\n",
+        )
+
+    def test_lost_recovery_blocks_output_with_and_without_damaged_files(self):
+        errors = {self.volume: [(1000, 1001)]}
+        loading = (
+            f"[WARN]  {self.volume.name} - unreadable (Input/output error)\n"
+            "Loading: 100.0%  |  <rate>\n"
+        )
+        self.check_output(
+            errors,
+            20,
+            VerifyResult.OK,
+            loading + "Scanning: 100.0%  |  <rate>\n"
+            "[WARN]  1 damaged spot (64.0 KiB unreadable) in the recovery data, all files intact\n"
+            "[INFO]  Recovery blocks lost: 1 of 5 (20%)\n"
+            "[INFO]  Recovery blocks needed: 0 of 4 (0%)\n",
+            "[  OK]  Verification passed with damage within the 20% limit\n",
+            "[  OK]  Disc kept with damage within the 20% limit\n",
+        )
+        errors[self.big] = [(0, 1)]
+        self.check_output(
+            errors,
+            10,
+            VerifyResult.REPAIRABLE,
+            loading + "[WARN]  Media/Films/big.bin - unreadable (Input/output error)\n"
+            "Scanning: 100.0%  |  <rate>\n"
+            "[WARN]  2 damaged spots (128.0 KiB unreadable)\n"
+            "[INFO]  Recovery blocks lost: 1 of 5 (20%)\n"
+            "[INFO]  Recovery blocks needed: 1 of 4 (25%)\n"
+            "[INFO]  Repair possible: yes\n",
+            "[ ERR]  Verification FAILED with damage above the 10% limit\n",
+        )
 
     def test_limit_counts_damaged_recovery_blocks_with_and_without_data_damage(self):
         for data_damage, limit in ((False, 20), (True, 40)):
@@ -681,7 +770,7 @@ class DamageLimitTests(TemporaryTests):
     def test_drive_default_includes_exactly_ten_percent(self):
         code, output = self.check([damaged_set(1, 10)], drive=True)
         self.assertEqual(code, 0)
-        self.assertIn("[WARN]  1 damaged spot, repair possible\n", output)
+        self.assertIn("[WARN]  1 damaged spot\n", output)
         self.assertIn("[INFO]  Recovery blocks needed: 1 of 10 (10%)\n", output)
         self.assertTrue(
             output.endswith("[  OK]  Verification passed with damage within the 10% limit\n")
@@ -693,7 +782,33 @@ class DamageLimitTests(TemporaryTests):
         for reports in ([above, below], [below, above]):
             code, output = self.check(reports, "--max-damage", "10")
             self.assertEqual(code, 1)
-            self.assertTrue(output.endswith("[WARN]  Verification found repairable damage\n"))
+            self.assertEqual(output.count("Recovery blocks needed:"), 2)
+            self.assertTrue(
+                output.endswith("[ ERR]  Verification FAILED with damage above the 10% limit\n")
+            )
+
+    def test_no_readable_recovery_blocks(self):
+        report = damaged_set(3, 78)
+        report.available = 0
+        code, output = self.check([report], "--max-damage", "100")
+        self.assertEqual(code, 2)
+        self.assertTrue(
+            output.endswith(
+                "[INFO]  Recovery blocks lost: 78 of 78 (100%)\n"
+                "[INFO]  Recovery blocks needed: 3 of 0\n"
+                "[INFO]  Repair possible: no\n"
+                "[ ERR]  Verification FAILED with damage above the 100% limit\n"
+            )
+        )
+
+    def test_failed_par2_check_takes_precedence_over_the_damage_limit(self):
+        code, output = self.check([damaged_set(2, 78), ValueError("invalid index")])
+        self.assertEqual(code, 2)
+        self.assertTrue(
+            output.endswith(
+                "[ ERR]  PAR2 verification failed: invalid index\n[ ERR]  Verification FAILED\n"
+            )
+        )
 
     def test_folders_and_isos_require_intact_data_unless_overridden(self):
         for iso in (False, True):
@@ -735,6 +850,13 @@ class KeepDamagedDiscTests(TemporaryTests):
         drive.mount_with_retry.return_value = (self.root, None)
         args = build_parser().parse_args(["burn", "-i", str(self.root), *options])
         output = io.StringIO()
+        replies = iter(answers)
+
+        def answer(question):
+            reply = next(replies)
+            print(question + reply)
+            return reply
+
         with (
             patch.object(burn, "check_deps"),
             patch.object(burn, "resolve_device", return_value=drive.device),
@@ -743,7 +865,7 @@ class KeepDamagedDiscTests(TemporaryTests):
             patch.object(burn.udev, "is_available", return_value=True),
             patch.object(burn, "prompt_disc"),
             patch.object(burn.time, "sleep"),
-            patch.object(burn, "styled_input", side_effect=answers) as prompt,
+            patch.object(burn, "styled_input", side_effect=answer) as prompt,
             patch.object(burn, "iso_volume_label", side_effect=lambda path: path.stem),
             patch.object(burn, "_other_drives", return_value=[]),
             patch.object(burn, "wait_for_burned_disc", return_value=drive.device),
@@ -768,6 +890,19 @@ class KeepDamagedDiscTests(TemporaryTests):
         drive.eject.assert_called_once()
         self.assertIn("Kept with repairable damage: disc 1 (disc_0001)", output)
 
+    def test_failed_verdict_immediately_precedes_keep_prompt(self):
+        code, _, _, output = self.burn([damaged_set(12, 78)], ["k"])
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "[INFO]  Post-burn verification...\n"
+            "[WARN]  1 damaged spot\n"
+            "[INFO]  Recovery blocks needed: 12 of 78 (16%)\n"
+            "[INFO]  Repair possible: yes\n"
+            "[ ERR]  Verification FAILED with damage above the 10% limit\n"
+            f"{KEEP}k\n[  OK]  Disc 1/1 done\n",
+            output,
+        )
+
     def test_retry_and_cancel(self):
         code, prompts, _, output = self.burn([damaged_set(10, 99), Par2Report()], ["r"])
         self.assertEqual(code, 0)
@@ -778,18 +913,24 @@ class KeepDamagedDiscTests(TemporaryTests):
         drive.eject.assert_not_called()
 
     def test_unrepairable_disc_cannot_be_kept(self):
-        exit_code, prompts, _, _ = self.burn(
+        exit_code, prompts, _, output = self.burn(
             [damaged_set(11, 10)] * 2, ["k", "q"], "--max-damage", "100"
         )
         self.assertEqual(exit_code, 1)
         self.assertNotIn(KEEP, prompts)
+        self.assertIn(
+            "[INFO]  Repair possible: no\n"
+            "[ ERR]  Verification FAILED with damage above the 100% limit\n"
+            "[ ERR]  Post-burn verification failed!\n",
+            output,
+        )
 
     def test_default_keeps_disc_without_asking_continues_and_names_it_in_summary(self):
         code, prompts, drive, output = self.burn([damaged_set(1, 10), Par2Report()], [], discs=2)
         self.assertEqual(code, 0)
         self.assertEqual(prompts, [])
         self.assertEqual(drive.burn.call_count, 2)
-        self.assertIn("[WARN]  1 damaged spot, repair possible\n", output)
+        self.assertIn("[WARN]  1 damaged spot\n", output)
         self.assertIn("[  OK]  Disc kept with damage within the 10% limit\n", output)
         self.assertTrue(
             output.endswith("[WARN]  Kept with repairable damage: disc 1 (disc_0001)\n")
