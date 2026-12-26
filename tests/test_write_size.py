@@ -44,6 +44,7 @@ class WriteSizeTests(unittest.TestCase):
 
     def test_burn_checks_padding_for_both_inputs_and_block_boundaries(self):
         args = argparse.Namespace(
+            label=None,
             skip_fit_check=False,
             no_verify=True,
             accept_folder_changes=False,
@@ -73,11 +74,11 @@ class WriteSizeTests(unittest.TestCase):
                         drive = Mock(device="/dev/test")
                         if capacity < required:
                             with self.assertRaises(SystemExit):
-                                _burn_one_disc(args, self.root, item, 1, 1, drive, required)
+                                _burn_one_disc(args, self.root, item, "Test", 1, 1, drive, required)
                             drive.burn.assert_not_called()
                             drive.burn_folder.assert_not_called()
                         else:
-                            _burn_one_disc(args, self.root, item, 1, 1, drive, required)
+                            _burn_one_disc(args, self.root, item, "Test", 1, 1, drive, required)
                             self.assertEqual(
                                 drive.burn.call_count + drive.burn_folder.call_count, 1
                             )
@@ -183,8 +184,9 @@ class WriteSizeTests(unittest.TestCase):
                         with self.assertRaises(SystemExit) as exc:
                             cmd_create(args)
                         self.assertEqual(exc.exception.code, 1)
-                        self.assertFalse((output / "images/disc_0001.iso").exists())
+                        self.assertEqual(list(output.rglob("*.iso")), [])
                     else:
                         cmd_create(args)
-                        self.assertEqual((output / "images/disc_0001.iso").stat().st_size, size)
+                        (image,) = output.rglob("*.iso")
+                        self.assertEqual(image.stat().st_size, size)
                     builder.assert_called_once()

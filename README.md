@@ -7,12 +7,13 @@ archive preparation from burning.
 
 For files you want to open directly, the default
 [raw mode](https://github.com/Xitee1/bd-archiver/wiki/Raw-data-discs) puts the
-original files on one data disc per run. It
+original files on data discs. It
 [plans](https://github.com/Xitee1/bd-archiver/wiki/Planning-raw-discs) a larger
 incoming collection across discs, previews packing alternatives in name,
-modification-time or content-date order and builds the next disc from the units
-you select, using reflinks, hardlinks or verified copies. Afterwards it offers to
-remove the archived files from the source; the rest stays for the next disc.
+modification-time or content-date order and builds the discs you select, using
+reflinks, hardlinks or verified copies. `--show-all-discs` lists what goes onto
+every disc before you decide. Afterwards it offers to remove the archived files
+from the source; the rest stays for later discs.
 Content dates are read with ExifTool, falling back to file modification times;
 folders are ordered by their size-weighted date median. `--attach` adds info
 files to every disc. For compressed backups,
@@ -21,8 +22,10 @@ compression and splits data across multiple discs, even within large files,
 with a dedicated restore command to put the files back together.
 
 Archives are prepared as self-contained disc folders by default; add `--iso`
-to create ISO images instead. Exact filesystem sizing checks capacity without
-writing an ISO. You can verify the folders and try a restore before burning.
+to create ISO images instead. Each run keeps its discs in its own dated folder,
+and `--label 'BD_{0123}'` numbers their volume labels. Exact filesystem sizing
+checks capacity without writing an ISO. You can verify the folders and try a
+restore before burning.
 [Burning](https://github.com/Xitee1/bd-archiver/wiki/Burning) includes automatic
 post-burn verification and can be resumed from a chosen disc in the set.
 The burned disc is detected by its volume label in any drive, so it can be

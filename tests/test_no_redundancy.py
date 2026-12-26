@@ -103,13 +103,13 @@ class NoRedundancyIntegrationTests(unittest.TestCase):
                 "x",
                 "-tudf",
                 f"-o{restored}",
-                str(output / "images/disc_0001.iso"),
+                str(next(output.rglob("disc_0001.iso"))),
             ]
             if udf
             else [
                 shutil.which("bsdtar"),
                 "-xf",
-                str(output / "images/disc_0001.iso"),
+                str(next(output.rglob("disc_0001.iso"))),
                 "-C",
                 str(restored),
             ]

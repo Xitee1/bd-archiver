@@ -1,4 +1,4 @@
-"""Plan one directly readable disc from a source and build it with whole-disc PAR2 protection."""
+"""Plan a source across directly readable discs and build the selected ones with PAR2."""
 
 import contextlib
 import shlex
@@ -13,14 +13,22 @@ from pathlib import Path
 from bd_archive import __version__
 from bd_archive.archive.content_dates import ContentDate, scan_dates
 from bd_archive.archive.disc_folder import (
-    SINGLE_DISC,
     DiscFolder,
-    check_output_available,
+    disc_name,
+    project_dir,
     save_disc_set,
     tree_signature,
 )
 from bd_archive.archive.hardlinks import HardlinkTracker
-from bd_archive.archive.plan import STRATEGIES, Plan, disorder, make_units, proposals
+from bd_archive.archive.labels import label_range
+from bd_archive.archive.plan import (
+    STRATEGIES,
+    Plan,
+    disc_selection,
+    disorder,
+    make_units,
+    proposals,
+)
 from bd_archive.archive.plan_sizing import (
     RAW_V3_MARKER_TEXT,
     DiscLayout,
@@ -50,7 +58,7 @@ from bd_archive.constants import (
     MiB,
 )
 from bd_archive.shell.deps import check_deps
-from bd_archive.shell.format import human_bytes
+from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.tools import mkisofs, par2
 from bd_archive.tools.mediainfo import detect_disc_capacity
 from bd_archive.tools.optical import resolve_device
@@ -235,6 +243,78 @@ def _readme_notes(name: str, recovery: bool, attachments) -> str:
     return "FILES:\n" + "".join(f"  {entry:<{width}}{meaning}\n" for entry, meaning in rows)
 
 
+def _list_units(group, units):
+    """One line per unit: date, size and path."""
+    for i in group:
+        unit = units[i]
+        log.info(f"      {date_text(unit.date)}  {human_bytes(unit.size):>10}  {unit.path}")
+
+
+def _list_discs(plan: Plan, units, sizes, capacity: int, recovery_of, recovery_enabled: bool):
+    """Every disc of a plan with its units, then the units deferred by --max-free."""
+    for number, group in enumerate(plan, 1):
+        size = sizes[group]
+        parts = [
+            count_text(len(group), "unit"),
+            f"{human_bytes(size.payload)} data",
+            f"{human_bytes(size.free(capacity))} free",
+        ]
+        if recovery_enabled:
+            recovery = recovery_of(group)[0]
+            parts.append(f"{_recovery_text(recovery.bytes, recovery.data)} recovery")
+        log.info(f"    Disc {number}: {', '.join(parts)}")
+        _list_units(group, units)
+    included = {i for group in plan for i in group}
+    deferred = [i for i in range(len(units)) if i not in included]
+    if deferred:
+        size = human_bytes(sum(units[i].size for i in deferred))
+        log.info(f"    Deferred: {count_text(len(deferred), 'unit')}, {size} data")
+        _list_units(deferred, units)
+
+
+def _select_plan(plans) -> Plan | None:
+    """Ask for a plan unless there is nothing to choose; None cancels."""
+    available = [number for number, strategy in enumerate(STRATEGIES, 1) if plans[strategy]]
+    choice = available[0]
+    if len(available) == 1:
+        log.step("Automatically selected plan: no other plan available")
+    elif len({plans[STRATEGIES[number - 1]] for number in available}) == 1:
+        log.step("Automatically selected plan: all available plans are identical")
+    else:
+        log.blank()
+        while True:
+            answer = styled_input(
+                f"Select plan [1-{len(STRATEGIES)}] (Enter = {choice}, q = cancel): "
+            ).strip()
+            if answer.lower() == "q":
+                return None
+            if not answer:
+                break
+            if answer.isdigit() and int(answer) in available:
+                choice = int(answer)
+                break
+            log.warn("Choose a listed plan number that has a plan, or q.")
+        log.step(f"Selected plan {choice} ({STRATEGIES[choice - 1]})")
+    return plans[STRATEGIES[choice - 1]]
+
+
+def _select_discs(count: int) -> list[int] | None:
+    """Ask which discs of the plan to create, unless it has only one; None cancels."""
+    if count == 1:
+        return [1]
+    log.blank()
+    while True:
+        answer = styled_input(
+            f"Select discs [1-{count}], e.g. 2 or 1,{count} or 1-{count} (Enter = 1, q = cancel): "
+        ).strip()
+        if answer.lower() == "q":
+            return None
+        try:
+            return disc_selection(answer or "1", count)
+        except ValueError as exc:
+            log.warn(f"Invalid selection: {exc}.")
+
+
 def _create_raw(args):
     incompatible = [
         flag
@@ -275,9 +355,6 @@ def _create_raw(args):
     attachments = _attachments(
         getattr(args, "attach", None) or [], source, (output, work), args.name
     )
-    check_output_available(output)
-    # Folder output: the disc and its manifest directly in the output directory.
-    images = output / "images" if args.iso else output
 
     by_content = order_by == "content-date"
     deps = ["mkisofs"]
@@ -294,7 +371,7 @@ def _create_raw(args):
         if capacity is None or capacity <= 0:
             raise ValueError(f"No writable disc detected at {device}; insert one or use --bytes")
 
-    log.step("Scanning source and planning one raw data disc")
+    log.step("Scanning source and planning raw data discs")
     inventory = scan_raw_source(source)
     if by_content:
         log.info("Reading content dates with ExifTool...")
@@ -322,7 +399,6 @@ def _create_raw(args):
         raise ValueError("PAR2 needs at least one non-empty file; use -r none")
 
     publisher = f"bd-archive v{__version__}"
-    label = args.name
     layout = DiscLayout(
         args.name, publisher, tuple(attached), minimum, readme_allowance(args.description)
     )
@@ -370,6 +446,13 @@ def _create_raw(args):
     log.info("Checking filesystem, checksum and recovery space for candidate plans...")
     plans, sizes = checked_proposals(units, candidates, capacity, max_free, layout)
     recoveries = {}
+
+    def recovery_of(group):
+        if group not in recoveries:
+            recoveries[group] = plan_recovery(group, units, capacity, layout, fill)
+        return recoveries[group]
+
+    listed: dict[Plan, int] = {}
     for number, strategy in enumerate(STRATEGIES, 1):
         section(f"Plan {number} ({strategy})")
         field("Method", METHOD_TEXT[strategy])
@@ -377,12 +460,10 @@ def _create_raw(args):
         if plan is None:
             field("Result", "no plan within the free-space limit")
             continue
-        # The plan's first disc is the one this run creates.
+        # The block describes the plan's first disc, the default selection.
         group = plan[0]
         size = sizes[group]
-        if group not in recoveries:
-            recoveries[group] = plan_recovery(group, units, capacity, layout, fill)
-        recovery, estimate = recoveries[group]
+        recovery, estimate = recovery_of(group)
         deferred = len(units) - sum(len(g) for g in plan)
         field("Units", len(group))
         field("Data", human_bytes(size.payload))
@@ -412,8 +493,13 @@ def _create_raw(args):
             f"{len(plan) - 1}" + (f" (+ {deferred} deferred units)" if deferred else ""),
         )
         field("Order consistency", f"{order_consistency(disorder(plan, units)[0])}%")
-    available = [number for number, strategy in enumerate(STRATEGIES, 1) if plans[strategy]]
-    if not available:
+        if getattr(args, "show_all_discs", False):
+            if plan in listed:
+                log.info(f"    Same discs as plan {listed[plan]}")
+            else:
+                listed[plan] = number
+                _list_discs(plan, units, sizes, capacity, recovery_of, recovery_enabled)
+    if not any(plans.values()):
         if max_free is None:
             raise ValueError(
                 "No supported plan found; a disc containing only empty files/directories "
@@ -422,95 +508,168 @@ def _create_raw(args):
         log.blank()
         log.info("No plan meets the free-space limit; nothing was created.")
         return
-    distinct = {plans[STRATEGIES[number - 1]][0] for number in available}
-    if args.yes:
-        # Without a prompt, prefer the most ordered plan.
-        choice = available[-1]
-        log.step(f"Automatically selected plan {choice} ({STRATEGIES[choice - 1]}): -y")
-    elif len(distinct) > 1:
-        choice = available[0]
-        log.blank()
-        while True:
-            answer = styled_input(
-                f"Select plan [1-{len(STRATEGIES)}] (Enter = {choice}, q = cancel): "
-            ).strip()
-            if answer.lower() == "q":
-                log.info("Cancelled; nothing was created.")
-                return
-            if not answer:
-                break
-            if answer.isdigit() and int(answer) in available:
-                choice = int(answer)
-                break
-            log.warn("Choose a listed plan number that has a plan, or q.")
-        log.step(f"Selected plan {choice} ({STRATEGIES[choice - 1]})")
-    elif len(available) > 1:
-        choice = available[0]
-        log.step("Automatically selected plan: all available plans are identical")
-    else:
-        choice = available[0]
-        log.step("Automatically selected plan: no other plan available")
-    plan = plans[STRATEGIES[choice - 1]]
-    group = plan[0]
-    selected = [units[i] for i in group]
+    plan = _select_plan(plans)
+    numbers = None if plan is None else _select_discs(len(plan))
+    if numbers is None:
+        log.info("Cancelled; nothing was created.")
+        return
+    groups = [plan[number - 1] for number in numbers]
+    labels = [
+        args.label.at(position) if args.label else args.name
+        for position in range(1, len(groups) + 1)
+    ]
     section("Disc layout")
-    field("Volume label", args.name)
+    field("Volume label" if len(set(labels)) == 1 else "Volume labels", label_range(labels))
     for line in _layout_lines(args.name, attachments, recovery_enabled):
         log.info(f"  {line}")
     log.blank()
     log.info("Keep the selected files unchanged until creation finishes.")
-    if not args.yes and not prompt_yn("Create this disc?", default_yes=False):
+    if not args.yes and not prompt_yn(
+        f"Create {count_text(len(groups), 'disc')}?", default_yes=False
+    ):
         log.info("Cancelled; nothing was created.")
         return
 
-    # Recheck after the interactive prompt, before the first file is created.
-    for unit in selected:
-        check_unit(source, unit)
-    for path, entries in attachments:
-        if scan_attachment(path) != entries:
-            raise ValueError(f"Attachment changed: {path}; run create again")
     by_path = {e.path: e for e in inventory}
-    ancestors = sorted(
-        {
-            "/".join(unit.path.split("/")[:depth])
-            for unit in selected
-            for depth in range(1, unit.path.count("/") + 1)
-        }
-    )
-    items = [
-        StageItem(source / path, f"{args.name}/{path}", by_path[path], link=False)
-        for path in ancestors
-    ]
-    items += [
-        StageItem(source / e.path, f"{args.name}/{e.path}", e, link=True)
-        for unit in selected
-        for e in unit.entries
-    ]
-    items += [
-        StageItem(path.parent / e.path, e.path, e, link=False)
-        for path, entries in attachments
-        for e in entries
-    ]
-    disc_inventory = layout.disc_entries(group, units)
 
+    def check_sources(selected):
+        for unit in selected:
+            check_unit(source, unit)
+        for path, entries in attachments:
+            if scan_attachment(path) != entries:
+                raise ValueError(f"Attachment changed: {path}; run create again")
+
+    def ancestors_of(selected):
+        return sorted(
+            {
+                "/".join(unit.path.split("/")[:depth])
+                for unit in selected
+                for depth in range(1, unit.path.count("/") + 1)
+            }
+        )
+
+    def items_of(selected):
+        items = [
+            StageItem(source / path, f"{args.name}/{path}", by_path[path], link=False)
+            for path in ancestors_of(selected)
+        ]
+        items += [
+            StageItem(source / e.path, f"{args.name}/{e.path}", e, link=True)
+            for unit in selected
+            for e in unit.entries
+        ]
+        items += [
+            StageItem(path.parent / e.path, e.path, e, link=False)
+            for path, entries in attachments
+            for e in entries
+        ]
+        return items
+
+    # Recheck after the interactive prompts, before the first file is created.
+    archived = [units[i] for group in groups for i in group]
+    check_sources(archived)
+    project = project_dir(output)
+    if args.iso:
+        # Each image is built from a temporary tree that is removed before the next one.
+        for group in groups:
+            check_space(work, items_of([units[i] for i in group]))
+    else:
+        check_space(project, items_of(archived))
     output_created = not output.exists()
-    images_created = not images.exists()
+    project.mkdir(parents=True)
+    discs = []
+    try:
+        for position, (group, label) in enumerate(zip(groups, labels, strict=True), 1):
+            log.step(f"Creating disc {position} of {len(groups)} ({label})")
+            selected = [units[i] for i in group]
+            check_sources(selected)
+            disc = _build_disc(
+                args,
+                project / disc_name(position, args.iso),
+                items_of(selected),
+                layout.disc_entries(group, units),
+                label=label,
+                layout=layout,
+                capacity=capacity,
+                fill=fill,
+                work=work,
+                attachments=attachments,
+                software=software,
+            )
+            save_disc_set(project, [*discs, disc], capacity, saved=len(discs))
+            discs.append(disc)
+            path = disc if args.iso else disc.root
+            size = disc.stat().st_size if args.iso else disc.image_bytes
+            log.ok(f"Raw disc ready: {path} ({human_bytes(size)})")
+    finally:
+        # A failed run leaves the source unchanged and keeps only finished discs.
+        burn_command = f"bd-archive burn -i {shlex.quote(str(project))}"
+        if not discs:
+            shutil.rmtree(project, ignore_errors=True)
+        elif len(discs) < len(groups):
+            unfinished = project / disc_name(len(discs) + 1, args.iso)
+            if unfinished.is_dir():
+                shutil.rmtree(unfinished, ignore_errors=True)
+            else:
+                unfinished.unlink(missing_ok=True)
+            log.blank()
+            log.warn(
+                f"Stopped after {len(discs)} of {count_text(len(groups), 'disc')}; "
+                "the finished ones can be burned. Source unchanged."
+            )
+            log.info(f"Next step: {burn_command}")
+        if args.workdir is None:
+            with contextlib.suppress(OSError):
+                work.rmdir()
+        if not discs and output_created:
+            with contextlib.suppress(OSError):
+                output.rmdir()
+
+    log.blank()
+    log.ok(f"{count_text(len(discs), 'disc')} ready: {label_range(labels)}")
+    if args.yes:
+        log.info("Source unchanged: -y never removes archived units.")
+    elif prompt_yn(
+        f"Remove the {count_text(len(archived), 'archived unit')} from the source?",
+        default_yes=False,
+    ):
+        remove_units(source, archived, ancestors_of(archived))
+        log.ok(f"Removed {count_text(len(archived), 'archived unit')} from the source")
+    else:
+        log.info("Source unchanged: the next run plans these units again.")
+    log.info(f"Next step: {burn_command}")
+
+
+def _build_disc(
+    args,
+    target: Path,
+    items: list[StageItem],
+    inventory: list[RawEntry],
+    *,
+    label: str,
+    layout: DiscLayout,
+    capacity: int,
+    fill: bool,
+    work: Path,
+    attachments,
+    software,
+) -> DiscFolder | Path:
+    """Build one disc folder, or an ISO from a temporary tree, and check its size.
+
+    A disc folder is built in place; the caller removes it when this fails.
+    """
+    publisher = layout.publisher
     staging = None
-    published = False
     try:
         if args.iso:
             work.mkdir(parents=True, exist_ok=True)
             staging = Path(tempfile.mkdtemp(prefix="raw-", dir=work))
             root = staging / "disc"
         else:
-            images.mkdir(parents=True, exist_ok=True)
-            root = images / SINGLE_DISC
-        check_space(root, items)
+            root = target
         root.mkdir()
-        if staging is None:
-            staging = root
         (root / args.name).mkdir()
-        log.step("Bringing selected files into the disc folder")
+        log.info("Bringing selected files into the disc folder")
         digests, transferred = stage(items, root)
         log.info(
             "File transfer: "
@@ -535,12 +694,12 @@ def _create_raw(args):
         metadata = root / RAW_METADATA_DIR
         metadata.mkdir()
         (metadata / RAW_V3_MARKER).write_text(RAW_V3_MARKER_TEXT, encoding="utf-8")
-        log.step("Creating SHA-512 checksums for all disc files")
-        write_raw_checksums(root, disc_inventory, metadata / RAW_CHECKSUMS, digests=digests)
+        log.info("Creating SHA-512 checksums for all disc files")
+        write_raw_checksums(root, inventory, metadata / RAW_CHECKSUMS, digests=digests)
         check_payload("hashing")
         recovery = None
         choice = choose_recovery(
-            metadata, entries, disc_inventory, capacity, payload_iso_size, layout, fill
+            metadata, entries, inventory, capacity, payload_iso_size, layout, fill
         )
         if fill and choice.sizing is not None and not choice.fill_bytes:
             log.info(fill_skipped_message(choice.extra))
@@ -548,9 +707,9 @@ def _create_raw(args):
         if blocks:
             recovery_bytes = blocks * sizing.block_size
             roots = sorted(
-                {e.path.split("/")[0] for e in disc_inventory if stat.S_ISREG(e.mode) and e.size}
+                {e.path.split("/")[0] for e in inventory if stat.S_ISREG(e.mode) and e.size}
             )
-            log.step("Creating PAR2 recovery data")
+            log.info("Creating PAR2 recovery data")
             index = metadata / RAW_PAR2_INDEX
             par2.create_disc(
                 root,
@@ -596,47 +755,18 @@ def _create_raw(args):
             if disc_write_bytes(folder.image_bytes) > capacity:
                 raise ValueError("Disc folder exceeds disc capacity including 32-KiB write padding")
             check_payload("measuring")
-            iso_size = folder.image_bytes
-            save_disc_set(images, [folder])
-        else:
-            images.mkdir(parents=True, exist_ok=True)
-            pending = staging / "disc.iso"
-            log.step("Building directly readable disc image")
-            mkisofs.build(pending, entries, label, publisher, rock_ridge=True)
-            if disc_write_bytes(pending.stat().st_size) > capacity:
-                raise ValueError(
-                    "Built ISO exceeds disc capacity including 32-KiB write padding; "
-                    "no burnable image was saved."
-                )
-            check_payload("building the ISO")
-            iso_size = pending.stat().st_size
-            pending.rename(images / "disc_0001.iso")
-        published = True
+            return folder
+        pending = staging / "disc.iso"
+        log.info("Building directly readable disc image")
+        mkisofs.build(pending, entries, label, publisher, rock_ridge=True)
+        if disc_write_bytes(pending.stat().st_size) > capacity:
+            raise ValueError(
+                "Built ISO exceeds disc capacity including 32-KiB write padding; "
+                "no burnable image was saved."
+            )
+        check_payload("building the ISO")
+        return pending.rename(target)
     finally:
-        # A failed run leaves the source unchanged and removes everything it created.
         # Hardlinked disc files are only additional names of the source files.
-        if staging is not None and (args.iso or not published):
+        if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
-        if not published and images_created:
-            with contextlib.suppress(OSError):
-                images.rmdir()
-        if args.workdir is None:
-            with contextlib.suppress(OSError):
-                work.rmdir()
-        if not published and output_created:
-            with contextlib.suppress(OSError):
-                output.rmdir()
-
-    disc_path = images / ("disc_0001.iso" if args.iso else SINGLE_DISC)
-    log.ok(f"Raw disc ready: {disc_path} ({human_bytes(iso_size)})")
-    log.blank()
-    if args.yes:
-        log.info("Source unchanged: -y never removes archived units.")
-    elif prompt_yn(
-        f"Remove the {len(selected)} archived units from the source?", default_yes=False
-    ):
-        remove_units(source, selected, ancestors)
-        log.ok(f"Removed {len(selected)} archived units from the source")
-    else:
-        log.info("Source unchanged: the next run plans these units again.")
-    log.info(f"Next step: bd-archive burn -i {shlex.quote(str(output))}")

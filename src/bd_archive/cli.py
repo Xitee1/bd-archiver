@@ -9,6 +9,7 @@ import textwrap
 import argcomplete
 
 from bd_archive import __version__
+from bd_archive.archive.labels import parse_label
 from bd_archive.archive.plan import ORDERS, grouping
 from bd_archive.archive.share import parse_redundancy, parse_share
 from bd_archive.commands.burn import cmd_burn
@@ -81,14 +82,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--source",
         required=True,
         help="Source directory, including subfolders. Raw mode archives whole units from it "
-        "on one disc; the rest stays for later runs.",
+        "on the discs you select; the rest stays for later runs.",
     )
     common.add_argument(
         "-n",
         "--name",
         required=True,
-        help="Archive name: up to 27 characters, using A-Z, a-z, 0-9, ._+-. Raw mode uses it "
-        "as the volume label and as the name of the folder holding the files on the disc.",
+        help="Archive name: up to 27 characters, using A-Z, a-z, 0-9, ._+-. Names the "
+        "folder holding the files on the disc.",
+    )
+    common.add_argument(
+        "--label",
+        type=_argtype(parse_label),
+        default=None,
+        metavar="LABEL",
+        help="Volume label, up to 32 characters. A number in braces counts up from disc to "
+        "disc: 'BD_{0123}' gives BD_0123, BD_0124, ... (default: raw uses NAME, dar uses "
+        "NAME_G<generation>_<disc>)",
     )
     common.add_argument(
         "--description", default="", help="Optional archive description included in the README"
@@ -97,10 +107,10 @@ def build_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         required=True,
-        help="Output directory; disc folders are saved under discs/",
+        help="Output directory; each run saves its discs in a new folder discs_<date>_<time>",
     )
     common.add_argument(
-        "--iso", action="store_true", help="Write ISO images under images/ instead of disc folders"
+        "--iso", action="store_true", help="Write ISO images instead of disc folders"
     )
     common.add_argument(
         "-m",
@@ -149,15 +159,16 @@ def build_parser() -> argparse.ArgumentParser:
         "-y",
         "--yes",
         action="store_true",
-        help="Start after the preview without asking. Raw mode then selects the most "
-        "ordered plan and never removes archived units from the source.",
+        help="Skip the confirmation before creation. Raw mode still asks which plan and discs "
+        "to create if there is a choice, and never removes archived units from the source.",
     )
 
     raw_options = cr.add_argument_group(
         "Mode: raw",
-        "Original files and PAR2 on one disc, without compression. Selects whole units for "
-        "one disc, builds it from links or verified copies, and finally offers to remove the "
-        "archived units from the source (default: no). The following options require -m raw.",
+        "Original files and PAR2 on each disc, without compression. Plans whole units across "
+        "discs, builds the discs you select (default: the first) from links or verified "
+        "copies, and finally offers to remove the archived units from the source "
+        "(default: no). The following options require -m raw.",
     )
     raw_options.add_argument(
         "--group-by",
@@ -202,6 +213,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Add this file or folder to the disc root, e.g. an info file. It is never "
         "removed from its location and must be outside the source. Repeatable.",
+    )
+    raw_options.add_argument(
+        "--show-all-discs",
+        action="store_true",
+        help="List every disc of each plan with its units, sizes, dates, free space and "
+        "recovery data before asking which plan to use.",
     )
     dar_options = cr.add_argument_group(
         "Mode: dar",
@@ -268,7 +285,16 @@ def build_parser() -> argparse.ArgumentParser:
         "-i",
         "--input",
         required=True,
-        help="Output directory from create, containing discs/ or images/disc_*.iso",
+        help="Folder of one create run: discs_<date>_<time>",
+    )
+    bu.add_argument(
+        "--label",
+        type=_argtype(parse_label),
+        default=None,
+        metavar="LABEL",
+        help="Volume label for this run only, e.g. for a copy; the prepared discs keep theirs. "
+        "A number in braces, as in 'Copy_{1}', belongs to disc 1 of the set, also with "
+        "--start. Not possible for ISO images.",
     )
     bu.add_argument(
         "-D",
@@ -378,7 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         metavar="PATH",
-        help="Disc folders, ISO files or create output directories. "
+        help="Disc folders, ISO files or the discs_... folders of create runs. "
         "Reads discs in sorted order; alternative to --device (--iso is a legacy alias).",
     )
     ex.add_argument(
