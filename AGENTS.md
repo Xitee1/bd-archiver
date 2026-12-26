@@ -133,6 +133,7 @@ The error names the conflicting relative paths before archive/recovery creation.
   `--no-verify`. Behavior does not depend on the number of drives.
 - `extract -i/--input` accepts individual raw or DAR folders, project folders
   or ISO files (`--iso` remains an alias). Only ISO inputs need `udisksctl`.
+  `--pack-with` likewise accepts an individual DAR folder or ISO.
 - `verify` and the post-burn check compare PAR2 block checksums themselves
   (`archive/par2_check.py`), because `par2 verify` drops a whole file at its first
   read error. All reads go through `archive/disc_reader.py`: unreadable data becomes
@@ -147,7 +148,6 @@ The error names the conflicting relative paths before archive/recovery creation.
   hashed again; only then is par2's `<file>.1` removed (never use par2's purge option,
   it deletes PAR2 files). If the recovery files have unreadable areas, par2 gets a
   temporary copy with gaps. Existing output files stop the copy before it starts.
-  `--pack-with` likewise accepts an individual DAR folder or ISO.
 - Incomplete folder sets cannot be burned. DAR creation refuses a workdir holding
   files of an interrupted run. Keep folders and their
   manifest together and preserve permissions/mtimes when copying the set.

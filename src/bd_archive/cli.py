@@ -39,6 +39,13 @@ def _argtype(parse):
     return convert
 
 
+def _output_dir(value: str) -> str:
+    """Reject an empty path, e.g. from an unset shell variable: it would mean the current folder."""
+    if not value.strip():
+        raise ValueError("expected a directory; use . for the current one")
+    return value
+
+
 class _ListHelpFormatter(argparse.HelpFormatter):
     """Keep explicit line breaks in help text; wrap each line with a hanging indent.
 
@@ -106,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "-o",
         "--output",
+        type=_argtype(_output_dir),
         required=True,
         help="Output directory; each run saves its discs in a new folder discs_<date>_<time>",
     )
@@ -386,6 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument(
         "-o",
         "--output",
+        type=_argtype(_output_dir),
         required=True,
         help="Restore directory. DAR: empty or a previous restore of this chain. "
         "Raw: may hold other files, which are never overwritten",
