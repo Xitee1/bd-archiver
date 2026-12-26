@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bd_archive.archive import disc
+from bd_archive.archive.verify import DiscVerification
 from bd_archive.cli import build_parser
 from bd_archive.commands import burn
 from bd_archive.tools import eject as eject_tool
@@ -190,6 +191,7 @@ class BurnVerifyTests(unittest.TestCase):
             skip_fit_check=True,
             no_verify=False,
             no_close_tray=no_close_tray,
+            max_damage=10,
             speed=None,
             write_timeout=DEFAULT_WRITE_TIMEOUT,
             buffer=DEFAULT_RING_BUFFER,
@@ -211,7 +213,7 @@ class BurnVerifyTests(unittest.TestCase):
             patch("bd_archive.commands.burn.drives_with_label", return_value={"/dev/sr1"}),
             patch("bd_archive.commands.burn.wait_for_burned_disc", wait),
             patch("bd_archive.commands.burn.DiscIO", return_value=other) as disc_io,
-            patch("bd_archive.commands.burn.verify_disc", return_value=burn.VerifyResult.OK),
+            patch.object(burn, "verify_disc", return_value=DiscVerification(burn.VerifyResult.OK)),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             burn._burn_one_disc(args, self.root, self.iso, LABEL, 1, 1, burner, 100)

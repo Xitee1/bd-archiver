@@ -12,6 +12,7 @@ from bd_archive import __version__
 from bd_archive.archive.labels import parse_label
 from bd_archive.archive.plan import ORDERS, grouping
 from bd_archive.archive.share import parse_redundancy, parse_share
+from bd_archive.archive.verify import DEFAULT_MAX_DAMAGE
 from bd_archive.commands.burn import cmd_burn
 from bd_archive.commands.create import cmd_create
 from bd_archive.commands.extract import cmd_extract
@@ -44,6 +45,12 @@ def _output_dir(value: str) -> str:
     if not value.strip():
         raise ValueError("expected a directory; use . for the current one")
     return value
+
+
+def _max_damage(value: str) -> int:
+    if value.isdecimal() and (percent := int(value)) <= 100:
+        return percent
+    raise ValueError("expected a whole percentage between 0 and 100")
 
 
 class _ListHelpFormatter(argparse.HelpFormatter):
@@ -344,6 +351,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bu.add_argument("--no-verify", action="store_true", help="Skip post-burn verification")
     bu.add_argument(
+        "--max-damage",
+        type=_argtype(_max_damage),
+        metavar="PERCENT",
+        default=DEFAULT_MAX_DAMAGE,
+        help="Keep a disc without asking if repairable damage uses at most this percentage "
+        "of each PAR2 set's recovery blocks, including lost blocks "
+        "(0-100, default: %(default)s). Use 0 to ask about any repairable damage.",
+    )
+    bu.add_argument(
         "--no-close-tray",
         action="store_true",
         help=(
@@ -369,18 +385,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # ── verify ──────────────────────────────────────────────────────────
-    sub.add_parser(
+    ve = sub.add_parser(
         "verify",
         help="Check a disc, directory or ISO with PAR2 or SHA-512",
         description="Check raw or DAR data without modifying it, reading past unreadable areas. "
         "Uses SHA-512 checksums when PAR2 is absent. "
-        "Exit codes: 0 = OK, 1 = repairable, 2 = broken.",
-    ).add_argument(
+        "Exit codes: 0 = intact or within the limit, 1 = repairable above the limit, 2 = broken.",
+    )
+    ve.add_argument(
         "target",
         nargs="?",
         default=None,
         help="Mounted disc/directory, device (e.g. /dev/sr0) or .iso file. "
         "Omit to use the auto-detected drive.",
+    )
+    ve.add_argument(
+        "--max-damage",
+        type=_argtype(_max_damage),
+        metavar="PERCENT",
+        help="Pass if repairable damage uses at most this percentage of each PAR2 set's "
+        "recovery blocks, including lost blocks (0-100). Use 0 to require an intact disc. "
+        f"Default: {DEFAULT_MAX_DAMAGE} for drives, 0 for folders and ISO files because "
+        "they can still be replaced before burning.",
     )
 
     # ── extract ─────────────────────────────────────────────────────────

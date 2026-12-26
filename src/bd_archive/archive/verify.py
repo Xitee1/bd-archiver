@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 from pathlib import Path
 
 from bd_archive.archive.checksums import verify_manifest
@@ -8,6 +9,22 @@ from bd_archive.archive.raw import find_raw_disc
 from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.tools.par2 import VerifyResult, is_par2_index
 from bd_archive.ui.logger import log
+
+DEFAULT_MAX_DAMAGE = 10
+
+
+@dataclass(frozen=True)
+class DiscVerification:
+    result: VerifyResult
+    accepted_damage: bool = False
+
+
+def _within_limit(report: Par2Report, max_damage: int) -> bool:
+    # A spot can damage a repeated PAR2 packet without costing a recovery block.
+    if max_damage == 0 or not report.recovery_blocks:
+        return False
+    used = report.needed + report.recovery_blocks - report.available
+    return used * 100 <= max_damage * report.recovery_blocks
 
 
 def log_damage(report: Par2Report) -> None:
@@ -28,14 +45,15 @@ def log_damage(report: Par2Report) -> None:
     log.info(blocks)
 
 
-def verify_disc(disc_path: Path, label: str = "", quiet: bool = False) -> VerifyResult:
+def verify_disc(
+    disc_path: Path, label: str = "", *, max_damage: int = 0, post_burn: bool = False
+) -> DiscVerification:
     """Verify with PAR2 where available, otherwise with SHA-512 checksums.
 
-    `quiet` suppresses the success chatter (step header, per-index info,
-    OK lines) for callers that report the outcome themselves (post-burn
-    check inside `burn`); warnings and errors always print.
+    Post-burn checks suppress routine success messages but still report
+    damage, including discs kept automatically.
     """
-    if not quiet:
+    if not post_burn:
         log.step(f"Verifying: {label or disc_path}")
 
     # PAR2 alone is sufficient: the block checksums cover all data and every
@@ -80,11 +98,12 @@ def verify_disc(disc_path: Path, label: str = "", quiet: bool = False) -> Verify
         # Nothing verifiable is not "verified OK" — a wrong disc, an
         # empty mount, or a botched burn must not pass.
         log.error("No PAR2 files or SHA-512 checksums found — nothing could be verified")
-        return VerifyResult.BROKEN
+        return DiscVerification(VerifyResult.BROKEN)
 
     worst = VerifyResult.OK
+    within_limit = True
     for par2_index in par2_indices:
-        if not quiet:
+        if not post_burn:
             log.info(f"PAR2 check: {par2_index.relative_to(disc_path)}")
         try:
             report = check_par2(par2_index, disc_path if raw else par2_index.parent)
@@ -94,12 +113,13 @@ def verify_disc(disc_path: Path, label: str = "", quiet: bool = False) -> Verify
             continue
         if report.result != VerifyResult.OK:
             log_damage(report)
-        elif not quiet:
+            within_limit = within_limit and _within_limit(report, max_damage)
+        elif not post_burn:
             log.ok("PAR2: data intact")
         worst = max(worst, report.result, key=lambda result: result.value)
 
     for manifest, (base_dir, expected_files) in manifests.items():
-        if not quiet:
+        if not post_burn:
             log.info(f"SHA-512 check: {manifest.relative_to(disc_path)} (no PAR2 recovery)")
         try:
             verify_manifest(manifest, base_dir, expected_files=expected_files)
@@ -107,16 +127,20 @@ def verify_disc(disc_path: Path, label: str = "", quiet: bool = False) -> Verify
             log.error(f"SHA-512 verification failed: {exc}")
             worst = VerifyResult.BROKEN
         else:
-            if not quiet:
+            if not post_burn:
                 log.ok("SHA-512: data intact")
 
     if worst == VerifyResult.OK:
-        if not quiet:
+        if not post_burn:
             log.ok("Verification passed")
     elif worst == VerifyResult.REPAIRABLE:
-        if not quiet:
+        if within_limit:
+            action = "Disc kept" if post_burn else "Verification passed"
+            log.ok(f"{action} with damage within the {max_damage}% limit")
+            return DiscVerification(VerifyResult.OK, accepted_damage=True)
+        if not post_burn:
             log.warn("Verification found repairable damage")
     else:
         log.error("Verification FAILED")
 
-    return worst
+    return DiscVerification(worst)

@@ -43,9 +43,12 @@ cancel. This prompt also appears with `create -y` and `burn --skip-fit-check`.
 
 SHA-512 checksums help detect damaged data, while optional PAR2 recovery can
 reconstruct missing or corrupted bytes within its recovery limits. Verification
-reads past unreadable places on a disc and shows how much of the recovery data a
-repair would need; if a freshly burned disc has repairable damage, you decide
-whether to keep it. `extract` copies raw discs as well as DAR archives and repairs
+reads past unreadable places and reports damage. By default, `verify` and `burn`
+pass a disc in a drive if repairable damage uses at most 10% of each PAR2 set's
+recovery blocks, including lost blocks. Above that limit, `burn` asks whether to
+keep the disc. Use `--max-damage PERCENT` (0–100) to change the limit. Set it to
+0 to require an intact disc, the default for `verify` on folders and ISO files.
+`extract` copies raw discs as well as DAR archives and repairs
 damage automatically. The
 [verification](https://github.com/Xitee1/bd-archiver/wiki/Verification) and
 [restoration](https://github.com/Xitee1/bd-archiver/wiki/Restoring) guides explain
