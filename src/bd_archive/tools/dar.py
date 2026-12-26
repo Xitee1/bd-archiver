@@ -3,6 +3,7 @@ import os
 import re
 import signal
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -188,6 +189,71 @@ def list_saved_files(catalog_base: Path) -> list[str]:
     return files
 
 
+# Listing line of an entry: data status, other columns, "*" on hard links,
+# permissions.
+_LISTED_ENTRY_RE = re.compile(r"\[(.{5})\]\[.*\] ([ *])([a-z-][-rwxsStT]{9})\s")
+_LISTED_REMOVED_RE = re.compile(r"\[--- REMOVED ENTRY ----\] \(.*?\) \[.\] (.+)")
+
+
+@dataclass(frozen=True)
+class CatalogEntry:
+    """One path in a generation's catalog.
+
+    An incremental's catalog describes every path of the source.
+    `has_data` tells whether this generation stores the content.
+    """
+
+    mode: str = ""  # as in `ls -l`
+    size: int = 0
+    mtime: str = ""  # as from time.ctime()
+    has_data: bool = False
+    hard_link: bool = False
+    removed: bool = False
+
+    @property
+    def is_folder(self) -> bool:
+        return self.mode.startswith("d")
+
+
+def list_entries(base: Path, sequential: bool = False) -> tuple[dict[str, CatalogEntry], bool]:
+    """List an archive or isolated catalog; returns the entries and whether
+    the listing is complete.
+
+    `sequential` reads the slices themselves, which lists everything up to
+    the first missing slice without needing a catalog. The new session
+    makes dar decline missing slices, see extract().
+    """
+    cmd = ["dar", "-l", str(base), "-Q", "-ay"]  # -ay: sizes in bytes
+    if sequential:
+        cmd.append("--sequential-read")
+    r = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        errors="surrogateescape",
+        start_new_session=True,
+    )
+    entries: dict[str, CatalogEntry] = {}
+    for line in r.stdout.split("\n"):
+        if m := _LISTED_REMOVED_RE.fullmatch(line):
+            entries[m[1]] = CatalogEntry(removed=True)
+            continue
+        fields = line.split("\t", 4)
+        m = _LISTED_ENTRY_RE.match(fields[0])
+        if m is None or len(fields) != 5:
+            continue
+        entries[fields[4]] = CatalogEntry(
+            mode=m[3],
+            size=int(fields[2]),
+            mtime=fields[3],
+            has_data=m[1] in ("Saved", "InRef"),
+            hard_link=m[2] == "*",
+        )
+    return entries, r.returncode == 0
+
+
 def isolate_catalog(base_path: Path):
     """Isolate the catalog into a separate dar archive with sha512 hashes."""
     run(
@@ -261,14 +327,27 @@ class ExtractResult:
     missing_slice: str | None = None
 
 
-def _run_extract(cmd: list[str], quiet: bool = False) -> tuple[ExtractResult, list[str]]:
-    """Run one `dar -x`; returns the parsed result and dar's output lines."""
+# Announces an entry with -vt, before dar restores it. By then the entry
+# announced before is finished.
+_RESTORING_RE = re.compile(r"^Restoring file's (data|EA|FSA): (.+)$")
+
+
+def _run_extract(
+    cmd: list[str], quiet: bool = False, on_restoring: Callable[[str], None] | None = None
+) -> tuple[ExtractResult, list[str]]:
+    """Run one `dar -x`; returns the parsed result and dar's output lines.
+
+    `on_restoring` gets the path of every entry whose data dar is about to
+    restore."""
+    if on_restoring is not None:
+        cmd = [*cmd, "-vt"]
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="surrogateescape",
         start_new_session=True,
     )
     assert proc.stdout is not None
@@ -279,6 +358,10 @@ def _run_extract(cmd: list[str], quiet: bool = False) -> tuple[ExtractResult, li
     try:
         with proc.stdout:
             for line in proc.stdout:
+                if on_restoring is not None and (m := _RESTORING_RE.match(line.rstrip("\n"))):
+                    if m[1] == "data":
+                        on_restoring(m[2])
+                    continue
                 lines.append(line.strip())
                 if not quiet:
                     print(f"  [dar] {line}", end="")
@@ -297,7 +380,7 @@ def _run_extract(cmd: list[str], quiet: bool = False) -> tuple[ExtractResult, li
                 elif m := _FAILED_COUNT_RE.match(line.strip()):
                     failed = int(m.group(1))
         proc.wait()
-    except KeyboardInterrupt:
+    except BaseException:
         # Own session → the tty's SIGINT never reached dar; kill it here.
         # Signal the whole process group (dar is its leader, see
         # start_new_session) so nothing it spawned outlives the cancel.
@@ -347,6 +430,9 @@ def extract(
     catalog_base: Path | None = None,
     overwrite: bool = False,
     sequential: bool = True,
+    only: Path | None = None,
+    skip: Path | None = None,
+    on_restoring: Callable[[str], None] | None = None,
 ) -> ExtractResult:
     """Extract a dar archive, skipping whatever slices are absent.
 
@@ -382,7 +468,12 @@ def extract(
     Set overwrite=True to make dar replace existing files without
     prompting (`-wa`). Required when extracting an incremental on
     top of a previously-extracted generation, where later gens
-    update files that earlier gens already restored.
+    update files that earlier gens already restored. dar deletes the
+    existing file before it looks for the slice with the new content.
+
+    `only` and `skip` are files with one relative path per line: restore
+    nothing else, or leave these out (a folder with everything below it).
+    For `on_restoring` see _run_extract().
     """
     cmd = ["dar", "-x", str(base_path), "-R", str(output_dir)]
     if sequential:
@@ -396,10 +487,14 @@ def extract(
         # be lost past PAR2's repair threshold), and is what makes
         # random-access mode work on a partial slice set.
         cmd += ["-A", str(catalog_base)]
+    if only is not None:
+        cmd += ["-[", str(only)]
+    if skip is not None:
+        cmd += ["-]", str(skip)]
     if sequential:
-        return _run_extract([*cmd, "-O"])[0]
+        return _run_extract([*cmd, "-O"], on_restoring=on_restoring)[0]
 
     bare_folders = _create_folders(cmd)
-    result, _ = _run_extract([*cmd, "-O", *_KEEP_FOLDER_ATTRIBUTES])
+    result, _ = _run_extract([*cmd, "-O", *_KEEP_FOLDER_ATTRIBUTES], on_restoring=on_restoring)
     result.bare_folders = bare_folders
     return result
