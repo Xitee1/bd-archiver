@@ -355,7 +355,7 @@ def build_parser() -> argparse.ArgumentParser:
     bu.add_argument(
         "--skip-fit-check",
         action="store_true",
-        help="Skip capacity checks, including too-small and oversized-media checks",
+        help="Skip size checks. An unformatted BD-RE still prompts for formatting.",
     )
     bu.add_argument(
         "--accept-folder-changes",
@@ -423,6 +423,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="DAR only: temporary slice storage (default: <output>/.bd-archive-work/). "
         "Use a tmpfs path to keep slices in RAM.",
+    )
+    ex.add_argument(
+        "--catalog",
+        nargs="+",
+        default=None,
+        metavar="FILE",
+        help="Isolated catalog file(s) of the chain, e.g. the "
+        "<name>-gen<N>-catalog.0001.dar that create persists in its "
+        "output directory. Used when restoring from a partial disc set "
+        "without disc 1 (which carries the catalog); without it, the "
+        "catalog at the end of the archive is used, which needs every "
+        "disc holding part of it. One file per generation.",
     )
 
     return p

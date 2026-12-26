@@ -19,7 +19,9 @@ folders are ordered by their size-weighted date median. `--attach` adds info
 files to every disc. For compressed backups,
 [DAR mode](https://github.com/Xitee1/bd-archiver/wiki/DAR-archives) supports
 compression and splits data across multiple discs, even within large files,
-with a dedicated restore command to put the files back together.
+with a dedicated restore command to put the files back together. An incomplete
+set of discs still restores the files stored on it, within the limits described
+in the [restoration guide](https://github.com/Xitee1/bd-archiver/wiki/Restoring).
 
 Archives are prepared as self-contained disc folders by default; add `--iso`
 to create ISO images instead. Each run keeps its discs in its own dated folder,
@@ -34,6 +36,10 @@ Drive write commands have a minimum timeout of 180 seconds by default, adjustabl
 with `burn --write-timeout SECONDS`. A 512 MiB ring buffer keeps the drive fed
 while reading the source pauses; raise it with `burn --buffer SIZE` for slow or
 unreliable source storage such as a NAS with hard disks.
+
+When `create` or `burn` detects a blank, unformatted BD-RE, it offers to format
+it in the selected drive. Press Enter to format and continue, or answer `n` to
+cancel. This prompt also appears with `create -y` and `burn --skip-fit-check`.
 
 SHA-512 checksums help detect damaged data, while optional PAR2 recovery can
 reconstruct missing or corrupted bytes within its recovery limits. Verification

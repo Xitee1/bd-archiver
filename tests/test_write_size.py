@@ -65,7 +65,7 @@ class WriteSizeTests(unittest.TestCase):
                         self.subTest(size=size, folder=item is folder, capacity=capacity),
                         patch("bd_archive.commands.burn.prompt_disc"),
                         patch(
-                            "bd_archive.commands.burn.detect_disc_capacity", return_value=capacity
+                            "bd_archive.commands.burn.prepare_disc_capacity", return_value=capacity
                         ),
                         patch("bd_archive.tools.mkisofs.estimate_size", return_value=size),
                         contextlib.redirect_stdout(io.StringIO()),
