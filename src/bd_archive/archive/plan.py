@@ -19,6 +19,20 @@ def grouping(value: str) -> int | None:
     return None if match[1] == "inf" else int(match[1])
 
 
+def disc_selection(value: str, count: int) -> list[int]:
+    """Parse the discs of a plan to create, such as ``5``, ``3,5`` or ``1-4``, in plan order."""
+    selected = set()
+    for part in value.split(","):
+        match = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", part)
+        if not match:
+            raise ValueError("expected disc numbers such as 5 or 3,5 or 1-4")
+        first, last = int(match[1]), int(match[2] or match[1])
+        if not 1 <= first <= last <= count:
+            raise ValueError(f"expected disc numbers from 1 to {count}, lower number first")
+        selected.update(range(first, last + 1))
+    return sorted(selected)
+
+
 ORDERS = ("name", "mtime", "content-date")
 STRATEGIES = ("efficient", "balanced", "ordered")
 _PACKING = {"efficient": "size", "balanced": "order", "ordered": "sequential"}

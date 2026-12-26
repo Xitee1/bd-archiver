@@ -17,11 +17,13 @@ from bd_archive.archive.dar_archive import (
 )
 from bd_archive.archive.disc import LoopMountError, loop_mounted
 from bd_archive.archive.disc_folder import (
-    check_output_available,
+    disc_name,
     prepare_folder,
+    project_dir,
     save_disc_set,
     tree_signature,
 )
+from bd_archive.archive.labels import label_range
 from bd_archive.archive.readme import write_readme
 from bd_archive.archive.share import FILL_MIN_PERMILLE, fill_skipped_message, parse_redundancy
 from bd_archive.archive.sizing import (
@@ -46,7 +48,7 @@ from bd_archive.constants import (
     PAR2_AND_MISC_OVERHEAD,
 )
 from bd_archive.shell.deps import check_deps
-from bd_archive.shell.format import human_bytes
+from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.tools import mkisofs
 from bd_archive.tools.dar import list_catalog_paths
 from bd_archive.tools.mediainfo import detect_disc_capacity
@@ -208,6 +210,7 @@ def cmd_create(args):
             ("--order-by", hasattr(args, "order_by")),
             ("--max-free", getattr(args, "max_free", None) is not None),
             ("--attach", bool(getattr(args, "attach", None))),
+            ("--show-all-discs", getattr(args, "show_all_discs", False)),
         )
         if active
     ]
@@ -233,12 +236,6 @@ def cmd_create(args):
 
     _validate_name(args.name)
 
-    try:
-        check_output_available(Path(args.output))
-    except ValueError as exc:
-        log.error(str(exc))
-        sys.exit(1)
-
     # Hard cap matches the pre-Phase-2 label format (32 - 5) so existing
     # archive names that lived right up against the old limit still work.
     # Names longer than ISO9660_LABEL_NAME_MAX (23) get truncated in the
@@ -247,7 +244,7 @@ def cmd_create(args):
     if len(args.name) > legacy_max_name_len:
         log.error(f"--name '{args.name}' is {len(args.name)} chars; max {legacy_max_name_len}")
         sys.exit(1)
-    if len(args.name) > ISO9660_LABEL_NAME_MAX:
+    if args.label is None and len(args.name) > ISO9660_LABEL_NAME_MAX:
         log.warn(
             f"--name '{args.name}' is {len(args.name)} chars; "
             f"volume labels will be truncated to {ISO9660_LABEL_NAME_MAX} chars "
@@ -262,6 +259,12 @@ def cmd_create(args):
         ref_catalog, base_gen = _resolve_base(args.base, args.name)
         generation = base_gen + 1
         log.info(f"Incremental against: {ref_catalog.name} (Gen {base_gen}) → new Gen {generation}")
+
+    # Runs share the output directory, so an earlier catalog may be there.
+    existing = sorted(Path(args.output).glob(f"{args.name}-gen{generation}-catalog.*.dar"))
+    if existing:
+        log.error(f"Catalog already exists: {existing[0]}; choose another output directory or -n")
+        sys.exit(1)
 
     # --pack-with: validate + catalogue the leftover ISO that will share
     # disc 1 with this archive. Loop-mounted briefly here; mounted again
@@ -348,15 +351,17 @@ def cmd_create(args):
 
     # Workdir must exist before --sample so the sample tempdir lives
     # in the user-chosen location (e.g. tmpfs). Default-pathed workdir
-    # also implies output_dir/disc_output_dir creation here, since the
-    # default workdir lives inside output_dir.
+    # also implies output_dir creation here, since the default workdir
+    # lives inside output_dir.
     output_dir = Path(args.output)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    disc_output_dir = output_dir / ("images" if args.iso else "discs")
-    disc_output_dir.mkdir(parents=True, exist_ok=True)
-
     workdir_is_default = args.workdir is None
     work_dir = Path(args.workdir) if args.workdir else output_dir / ".bd-archive-work"
+    leftovers = work_dir / "tmp"
+    if leftovers.is_dir() and any(leftovers.iterdir()):
+        # Slices of an interrupted run would be mistaken for this run's slices.
+        log.error(f"{leftovers} holds files of an earlier run; remove it or use another -w")
+        sys.exit(1)
+    output_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Compression-ratio preview ───────────────────────────────────────
@@ -595,17 +600,17 @@ def cmd_create(args):
     if ref_catalog is not None:
         log.info(f"Base catalog:  {args.base}")
 
-    if not args.yes and not prompt_yn("Proceed with creation?"):
-        log.warn("Cancelled by user")
+    if not args.yes and not prompt_yn(f"Create {count_text(n_discs, 'disc')}?", default_yes=False):
+        log.info("Cancelled; nothing was created.")
         if workdir_is_default:
             with contextlib.suppress(OSError):
                 work_dir.rmdir()
         with contextlib.suppress(OSError):
-            disc_output_dir.rmdir()
-        with contextlib.suppress(OSError):
             output_dir.rmdir()
         sys.exit(0)
 
+    project = project_dir(output_dir)
+    project.mkdir()
     dar_archive = DarArchive(cfg.dar_name, work_dir)
     tmp_dir = dar_archive.tmp_dir
 
@@ -665,7 +670,8 @@ def cmd_create(args):
 
     # Prepare discs sequentially; move generated payloads or build optional ISOs.
     log.step("Building ISO images" if args.iso else "Preparing disc folders")
-    folders = []
+    discs = []
+    labels = []
 
     publisher = f"bd-archive v{__version__}"
 
@@ -748,15 +754,16 @@ def cmd_create(args):
         # The per-archive README sits in there too — no top-level files.
         entries = [(f"{cfg.dar_name}/{p.name}", p) for p in sources]
 
-        # Label is "<truncated_name>_G<NN>_<NNNN>" — name budget derived
-        # from the actual suffix so variants (e.g. the packed-disc "+"
-        # marker) always fit the 32-byte ISO9660 limit.
+        # Without --label: "<truncated_name>_G<NN>_<NNNN>" — name budget
+        # derived from the actual suffix so variants (e.g. the packed-disc
+        # "+" marker) always fit the 32-byte ISO9660 limit.
         label_suffix = f"_G{cfg.generation:02d}_{i:04d}"
         if pack_iso is not None and i == 1:
             label_suffix += "+"  # marks a packed (shared, multi-archive) disc
         name_budget = ISO9660_VOLUME_LABEL_MAX - len(label_suffix)
-        volume_label = f"{cfg.name[:name_budget]}{label_suffix}"
-        disc_path = disc_output_dir / (f"disc_{i:04d}.iso" if args.iso else f"disc_{i:04d}")
+        volume_label = args.label.at(i) if args.label else f"{cfg.name[:name_budget]}{label_suffix}"
+        labels.append(volume_label)
+        disc_path = project / disc_name(i, args.iso)
         log.info(f"  preparing {disc_path.name}...")
         with contextlib.ExitStack() as stack:
             if pack_iso is not None and i == 1:
@@ -774,6 +781,7 @@ def cmd_create(args):
                     )
                     disc_path.unlink()
                     sys.exit(1)
+                discs.append(disc_path)
             else:
                 try:
                     folder = prepare_folder(
@@ -787,7 +795,7 @@ def cmd_create(args):
                 except ValueError as exc:
                     log.error(str(exc))
                     sys.exit(1)
-                folders.append(folder)
+                discs.append(folder)
                 iso_size = folder.image_bytes
             if i == 1 and pack_signature is not None and tree_signature(pack_iso) != pack_signature:
                 raise ValueError("The --pack-with folder changed during copying")
@@ -807,9 +815,9 @@ def cmd_create(args):
             pf.unlink(missing_ok=True)
         readme_path.unlink(missing_ok=True)
 
-    # Persist the isolated catalog alongside images/ for two reasons:
-    #   1. It survives `output_dir` being burned + the local images/
-    #      being deleted — user keeps the catalog as part of their
+    # Persist the isolated catalog beside the project folder for two reasons:
+    #   1. It survives the project folder being burned and then
+    #      deleted — user keeps the catalog as part of their
     #      regular backup.
     #   2. Future incremental generations will reference this file via
     #      `--base` (not implemented yet in this phase, but the artifact
@@ -833,8 +841,7 @@ def cmd_create(args):
         with contextlib.suppress(OSError):
             work_dir.rmdir()
 
-    if not args.iso:
-        save_disc_set(disc_output_dir, folders)
+    save_disc_set(project, discs, raw_capacity)
 
     # ── Summary ─────────────────────────────────────────────────────────
     ratio = total_archive * 100 // max(scan.total_bytes, 1)
@@ -842,7 +849,7 @@ def cmd_create(args):
     if pack_iso is not None:
         log.warn(f"Packed: {pack_iso}")
         log.warn(
-            f"  is superseded by {disc_output_dir.name}/disc_0001{'.iso' if args.iso else ''} "
+            f"  is superseded by {project.name}/{disc_name(1, args.iso)} "
             "— do NOT burn the original "
             "disc separately; retain it until the combined disc is burned and verified."
         )
@@ -856,7 +863,8 @@ def cmd_create(args):
         + (", plus filled free space (--fill-recovery)" if fill else "")
     )
     print(f"  Compression:  {cfg.comp_str}")
-    log.info(f"Disc output:   {disc_output_dir}")
+    print(f"  Labels:       {label_range(labels)}")
+    log.info(f"Disc output:   {project}")
     print(f"  Catalog:      {output_dir}/{cfg.dar_name}-catalog.*.dar")
-    log.info(f"Next step: bd-archive burn -i {shlex.quote(str(output_dir))}")
+    log.info(f"Next step: bd-archive burn -i {shlex.quote(str(project))}")
     log.info(f"The created files remain in {output_dir}.")

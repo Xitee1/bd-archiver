@@ -1,14 +1,17 @@
 """Turn PAR2's per-file verify output into one live scan line plus problem reports."""
 
+import errno
 import os
 import re
 import shutil
 import sys
 import time
+from collections.abc import Callable, Collection
 from pathlib import Path
 
-from bd_archive.shell.format import human_bytes
+from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.ui.logger import log
+from bd_archive.ui.progress import UPDATE_INTERVAL_S
 
 CLEAR_LINE = "\r\033[K"
 _FIELD_SEPARATOR = "  |  "
@@ -185,6 +188,160 @@ class Par2ScanProgress:
             return line
         # Print the report where the live line was, then redraw the live line below it.
         return CLEAR_LINE + line + self._live_line()
+
+
+class FileScanProgress(Par2ScanProgress):
+    """The same live line for files that bd-archive reads itself."""
+
+    def __init__(self, action: str, total: int):
+        super().__init__()
+        self.action = action
+        self.total = total
+        self.done = 0
+        self.start = self.last_update = time.monotonic()
+
+    def __enter__(self) -> "FileScanProgress":
+        return self
+
+    def __exit__(self, exc_type, *_) -> None:
+        if exc_type is None and self.total:
+            self._show()
+        print(self.finish(), end="", flush=True)
+
+    def reading(self, name: str) -> None:
+        print(self._opening(name), end="", flush=True)
+
+    def update(self, done: int) -> None:
+        """Set the number of bytes handled so far, including skipped ones."""
+        self.done = done
+        if time.monotonic() - self.last_update >= UPDATE_INTERVAL_S:
+            self._show()
+
+    def report(self, problem: str) -> None:
+        print(self._report(problem), end="", flush=True)
+
+    def report_unreadable(self, name: Path | str) -> None:
+        self.report(f"{name} - unreadable ({os.strerror(errno.EIO)})")
+
+    def _show(self) -> None:
+        self.last_update = time.monotonic()
+        pct = self.done * 100 / self.total
+        print(self._scan(f"{self.action}: {pct:.1f}%", pct), end="", flush=True)
+
+
+_PROGRESS_RE = re.compile(r"(\w+): (\d+(?:\.\d+)?)%")
+# Lines of `par2 repair` that repeat what extract reports from its own check.
+_REPEATED_RE = re.compile(
+    r"There are a total of \d+ data blocks\.|"
+    r"Repair is (required|possible)\.|"
+    r"\d+ file\(s\) (are missing|exist but are damaged|are ok)\.|"
+    r"You have \d+ out of \d+ data blocks available\.|"
+    r"You have \d+ recovery blocks available\.|"
+    r"You have an excess of \d+ recovery blocks\.|"
+    r"\d+ recovery blocks will be used to repair\."
+)
+
+
+class Par2RepairProgress(Par2ScanProgress):
+    """Group the output of `par2 repair` into the sections of extract.
+
+    Progress updates share one live line per step, whose last state stays. Without a
+    terminal, only that last state is shown, plus one update every five seconds.
+    Repeated lines and the files named in ``known`` are left out; any other line
+    passes through. ``on_repair`` is called before the first line of the actual repair.
+    """
+
+    def __init__(self, base_dir: Path, known: Collection[str], on_repair: Callable[[], None]):
+        super().__init__(base_dir)
+        self.known = known
+        self.on_repair: Callable[[], None] | None = on_repair
+        self.step: str | None = None  # name of the live progress
+        self.records: list[str] = []
+
+    def __call__(self, line: str) -> str:
+        self.records.append(line)
+        record = line.strip()
+        if not record:
+            return ""
+        if progress := _PROGRESS_RE.fullmatch(record):
+            return self._progress(progress[1], record, float(progress[2]))
+        if opening := _OPENING_RE.fullmatch(record):
+            text = self._opening(opening[1])
+            return text if self.tty else ""
+        if target := _TARGET_RE.fullmatch(record):
+            if target[2] == "found" or target[1] in self.known:
+                return ""
+            problem = log.warn_line(f"{target[1]} - {target[2]}") + "\n"
+            if self.tty and self.live is not None:
+                return CLEAR_LINE + problem + self._live_line()
+            return problem
+        if record.startswith("Loaded ") or record == f"{self.step}: done.":
+            return self._discard() + record + "\n"
+
+        before = self.finish()
+        if record == "Writing recovered data" or _REPEATED_RE.fullmatch(record):
+            return before
+        if counts := _FILE_COUNT_RE.fullmatch(record):
+            return (
+                f"{before}\nRecovery set: {count_text(int(counts[1]), 'file')} with recovery data, "
+                f"{count_text(int(counts[2]), 'file')} without recovery data.\n"
+            )
+        if size := _TOTAL_SIZE_RE.fullmatch(record):
+            self.total = int(size[1])
+        elif record == "Verifying source files:":
+            self.start = time.monotonic()
+            before += "\n"
+        elif record == "Scanning extra files:":
+            self.start = None
+        elif record in ("Computing Reed Solomon matrix.", "Verifying repaired files:"):
+            # A file with only extra data is repaired without computing anything.
+            if self.on_repair is not None:
+                print(before, end="")
+                self.on_repair()
+                self.on_repair, before = None, ""
+            if record == "Verifying repaired files:":
+                return before + log.section_text(record.removesuffix(":"))
+        return f"{before}{record}\n"
+
+    def finish(self) -> str:
+        text = self.live
+        if text is None:
+            return ""
+        return self._discard() + text + "\n"
+
+    def complete_output(self) -> str:
+        """Everything par2 printed, without progress states that were overwritten."""
+        records: list[str] = []
+        for record in self.records:
+            step = _PROGRESS_RE.fullmatch(record.strip())
+            previous = _PROGRESS_RE.fullmatch(records[-1].strip()) if records else None
+            if step and previous and step[1] == previous[1]:
+                records.pop()
+            records.append(record.rstrip("\r\n") + "\n")
+        return "".join(records)
+
+    def _discard(self) -> str:
+        shown = self.tty and self.live is not None
+        self.live = self.step = self.current = None
+        return CLEAR_LINE if shown else ""
+
+    def _progress(self, step: str, record: str, pct: float) -> str:
+        now = time.monotonic()
+        before = ""
+        if step != self.step:
+            # The file to scan is named before the first progress of the scan.
+            current = self.current if step == "Scanning" else None
+            before = self.finish()
+            self.step, self.current, self.last_log = step, current, now
+        self.live = record
+        if step == "Scanning" and self.start is not None:
+            self.live += rate_fields(self.total, pct, now - self.start)
+        if self.tty:
+            return before + CLEAR_LINE + self._live_line()
+        if now - self.last_log < 5:
+            return before
+        self.last_log = now
+        return before + self.live + "\n"
 
 
 _PAR2_LABEL_RE = re.compile(r"\s*\[par2\] (.*)", re.DOTALL)

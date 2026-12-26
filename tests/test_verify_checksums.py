@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from bd_archive.archive.par2_check import Par2Report
 from bd_archive.archive.raw import scan_raw_source, write_raw_checksums
 from bd_archive.archive.verify import verify_disc
 from bd_archive.commands.burn import _burn_one_disc
@@ -23,6 +24,13 @@ from bd_archive.constants import (
 from bd_archive.tools.burn_timeout import DEFAULT_WRITE_TIMEOUT
 from bd_archive.tools.growisofs import DEFAULT_RING_BUFFER
 from bd_archive.tools.par2 import VerifyResult
+
+CHECK_PAR2 = "bd_archive.archive.verify.check_par2"
+REPORTS = {
+    VerifyResult.OK: Par2Report(),
+    VerifyResult.REPAIRABLE: Par2Report(needed=1, available=2, spots=1, damaged={"file": 1}),
+    VerifyResult.BROKEN: Par2Report(needed=3, available=2, spots=1, damaged={"file": 1}),
+}
 
 
 class ChecksumVerificationTests(unittest.TestCase):
@@ -58,13 +66,9 @@ class ChecksumVerificationTests(unittest.TestCase):
 
     def test_raw_manifest_checks_all_files_and_escaped_names_without_par2(self):
         manifest = self.raw()
-        with (
-            patch("bd_archive.archive.verify.check_deps") as deps,
-            patch("bd_archive.archive.verify.par2.verify") as par2,
-        ):
+        with patch(CHECK_PAR2) as check:
             self.verify(VerifyResult.OK)
-        deps.assert_not_called()
-        par2.assert_not_called()
+        check.assert_not_called()
         lines = manifest.read_text().splitlines(keepends=True)
         manifest.write_text("".join(lines[:-1]))
         self.verify(VerifyResult.BROKEN)
@@ -107,9 +111,7 @@ class ChecksumVerificationTests(unittest.TestCase):
 
     def test_v3_checksums_cover_payload_and_attachments_but_not_root_readme(self):
         manifest = self.raw_v3()
-        with patch("bd_archive.archive.verify.check_deps") as deps:
-            self.verify(VerifyResult.OK)
-        deps.assert_not_called()
+        self.verify(VerifyResult.OK)
         (self.disc / RAW_README).write_text("Changed README")
         self.verify(VerifyResult.OK)
         (self.disc / "Info.txt").write_text("Changed attachment")
@@ -133,18 +135,13 @@ class ChecksumVerificationTests(unittest.TestCase):
         index = self.disc / RAW_METADATA_DIR / "recovery.par2"
         index.touch()
         (self.disc / "recovery.par2").touch()
-        with (
-            patch("bd_archive.archive.verify.check_deps"),
-            patch("bd_archive.archive.verify.par2.verify", return_value=VerifyResult.OK) as verify,
-        ):
+        with patch(CHECK_PAR2, return_value=REPORTS[VerifyResult.OK]) as check:
             self.verify(VerifyResult.OK)
-        verify.assert_called_once_with(index, base_dir=self.disc)
+        check.assert_called_once_with(index, self.disc)
 
     def test_v2_checksums_cover_payload_but_not_root_metadata(self):
         source, manifest = self.raw_v2()
-        with patch("bd_archive.archive.verify.check_deps") as deps:
-            self.verify(VerifyResult.OK)
-        deps.assert_not_called()
+        self.verify(VerifyResult.OK)
         # Missing recovery index may leave volumes; they are metadata.
         (self.disc / "recovery.vol000+001.par2").touch()
         self.verify(VerifyResult.OK)
@@ -168,12 +165,9 @@ class ChecksumVerificationTests(unittest.TestCase):
         index = self.disc / "recovery.par2"
         index.touch()
         for result in VerifyResult:
-            with (
-                patch("bd_archive.archive.verify.check_deps"),
-                patch("bd_archive.archive.verify.par2.verify", return_value=result) as verify,
-            ):
+            with patch(CHECK_PAR2, return_value=REPORTS[result]) as check:
                 self.verify(result)
-            verify.assert_called_once_with(index, base_dir=self.disc)
+            check.assert_called_once_with(index, self.disc)
 
     def test_legacy_sha512_without_marker(self):
         self.raw()
@@ -191,14 +185,9 @@ class ChecksumVerificationTests(unittest.TestCase):
                     self.raw()
                     index = self.disc / RAW_METADATA_DIR / "recovery.par2"
                 index.touch()
-                with (
-                    patch("bd_archive.archive.verify.check_deps"),
-                    patch(
-                        "bd_archive.archive.verify.par2.verify", return_value=VerifyResult.OK
-                    ) as verify,
-                ):
+                with patch(CHECK_PAR2, return_value=REPORTS[VerifyResult.OK]) as check:
                     self.verify(VerifyResult.OK)
-                verify.assert_called_once_with(index, base_dir=self.disc)
+                check.assert_called_once_with(index, self.disc)
 
     def test_missing_checksums_or_payload_fail(self):
         self.verify(VerifyResult.BROKEN)
@@ -242,12 +231,9 @@ class ChecksumVerificationTests(unittest.TestCase):
         index.touch()
         manifest.write_text("invalid SHA-512, unused when PAR2 is available\n")
         for result in VerifyResult:
-            with (
-                patch("bd_archive.archive.verify.check_deps"),
-                patch("bd_archive.archive.verify.par2.verify", return_value=result) as par2,
-            ):
+            with patch(CHECK_PAR2, return_value=REPORTS[result]) as check:
                 self.verify(result)
-            par2.assert_called_once_with(index)
+            check.assert_called_once_with(index, index.parent)
 
     def test_mixed_archives_check_unprotected_slices_and_catalogs(self):
         for foldered in (False, True):
@@ -258,13 +244,7 @@ class ChecksumVerificationTests(unittest.TestCase):
                 directory = self.disc / "plain" if foldered else self.disc
                 self.slice("Other-gen1.0001.dar", directory)
                 catalog, _ = self.slice("Other-gen1-catalog.0001.dar", directory)
-                with (
-                    patch("bd_archive.archive.verify.check_deps"),
-                    patch(
-                        "bd_archive.archive.verify.par2.verify",
-                        return_value=VerifyResult.REPAIRABLE,
-                    ),
-                ):
+                with patch(CHECK_PAR2, return_value=REPORTS[VerifyResult.REPAIRABLE]):
                     self.verify(VerifyResult.REPAIRABLE)
                     catalog.write_bytes(b"damaged")
                     self.verify(VerifyResult.BROKEN)
@@ -299,7 +279,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             patch("bd_archive.commands.burn.wait_for_burned_disc", return_value="/dev/mock"),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            _burn_one_disc(args, self.root, iso, 1, 1, drive, iso.stat().st_size)
+            _burn_one_disc(args, self.root, iso, "disc", 1, 1, drive, iso.stat().st_size)
         drive.burn.assert_called_once_with(
             iso, None, write_timeout=DEFAULT_WRITE_TIMEOUT, ring_buffer=DEFAULT_RING_BUFFER
         )

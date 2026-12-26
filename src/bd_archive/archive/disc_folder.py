@@ -1,4 +1,4 @@
-"""Portable disc folders and their off-disc burn manifest."""
+"""Project folders of create runs: disc folders or images and their off-disc burn manifest."""
 
 import errno
 import json
@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from bd_archive.archive.sizing import disc_write_bytes
@@ -15,28 +16,18 @@ from bd_archive.ui.logger import log
 from bd_archive.ui.progress import copy_with_progress
 
 MANIFEST = "manifest.json"
-# A raw run writes one disc: <output>/disc/ beside <output>/manifest.json.
-# DAR sets keep numbered folders: <output>/discs/disc_NNNN/ and discs/manifest.json.
-SINGLE_DISC = "disc"
 
 
-def _expected_names(count: int, single: bool) -> list[str]:
-    return [SINGLE_DISC] if single else [f"disc_{i:04d}" for i in range(1, count + 1)]
+def disc_name(number: int, iso: bool = False) -> str:
+    return f"disc_{number:04d}" + (".iso" if iso else "")
 
 
-def check_output_available(output: Path) -> None:
-    """Never mix a new run with existing or incomplete disc sets."""
-    images = output / "images"
-    discs = output / "discs"
-    if discs.exists() and not discs.is_dir():
-        raise ValueError(f"Disc output path is not a directory: {discs}")
-    if (
-        list(images.glob("disc_*.iso"))
-        or (discs.exists() and any(discs.iterdir()))
-        or os.path.lexists(output / SINGLE_DISC)
-        or os.path.lexists(output / MANIFEST)
-    ):
-        raise ValueError(f"{output} already contains disc output; choose another output directory")
+def project_dir(output: Path) -> Path:
+    """The folder one create run writes its discs to; runs in one output never mix."""
+    project = output / f"discs_{datetime.now():%Y-%m-%d_%H%M}"
+    if os.path.lexists(project):
+        raise ValueError(f"{project} already exists; wait a minute or choose another output")
+    return project
 
 
 def tree_signature(root: Path) -> dict[str, list[int]]:
@@ -176,46 +167,88 @@ def prepare_folder(
     return folder
 
 
-def save_disc_set(discs_dir: Path, folders: list[DiscFolder]) -> None:
-    """Publish the complete set only after every disc passed its size check.
-
-    A single disc may be named ``disc``; sets use ``disc_NNNN`` from 1.
-    """
-    data = {"version": 1, "discs": []}
-    single = len(folders) == 1 and folders[0].root.name == SINGLE_DISC
-    for folder, name in zip(folders, _expected_names(len(folders), single), strict=True):
-        if folder.root != discs_dir / name:
-            raise ValueError("Disc folders must be numbered consecutively from 1")
-        folder.check_unchanged()
-        data["discs"].append(
-            {
-                "directory": folder.root.name,
-                "volume_label": folder.volume_label,
-                "publisher": folder.publisher,
-                "rock_ridge": folder.rock_ridge,
-                "image_bytes": folder.image_bytes,
-                "signature": folder.signature,
-            }
-        )
-    # Exclusive creation prevents overwriting an existing user manifest.
-    with (discs_dir / MANIFEST).open("x", encoding="utf-8") as stream:
+def _write_manifest(project: Path, capacity: int, discs: list[dict]) -> None:
+    """Replace the manifest atomically, so an interrupted run keeps its finished discs."""
+    data = {"version": 1, "capacity_bytes": capacity, "discs": discs}
+    pending = project / f"{MANIFEST}.tmp"
+    with pending.open("w", encoding="utf-8") as stream:
         json.dump(data, stream, ensure_ascii=True, indent=2)
         stream.write("\n")
+    pending.replace(project / MANIFEST)
 
 
-def load_disc_set(discs_dir: Path) -> list[DiscFolder]:
-    manifest = discs_dir / MANIFEST
-    if not manifest.is_file():
+def save_disc_set(
+    project: Path, discs: list[DiscFolder] | list[Path], capacity: int, *, saved: int = 0
+) -> None:
+    """Publish the discs that passed their size check, numbered consecutively from 1.
+
+    ``capacity`` is the planned writable capacity of each disc. ``saved`` discs
+    are already part of the manifest and are not checked for changes again.
+    """
+    entries = []
+    for number, disc in enumerate(discs, 1):
+        iso = not isinstance(disc, DiscFolder)
+        path = disc if iso else disc.root
+        if path != project / disc_name(number, iso):
+            raise ValueError("Discs must be numbered consecutively from 1")
+        if iso:
+            entries.append({"image": path.name, "image_bytes": path.stat().st_size})
+            continue
+        if number > saved:
+            disc.check_unchanged()
+        entries.append(
+            {
+                "directory": path.name,
+                "volume_label": disc.volume_label,
+                "publisher": disc.publisher,
+                "rock_ridge": disc.rock_ridge,
+                "image_bytes": disc.image_bytes,
+                "signature": disc.signature,
+            }
+        )
+    _write_manifest(project, capacity, entries)
+
+
+@dataclass
+class DiscSet:
+    discs: list[DiscFolder] | list[Path]  # disc folders or ISO images
+    capacity: int | None  # planned capacity; None for sets created without it
+
+    @property
+    def iso(self) -> bool:
+        return not isinstance(self.discs[0], DiscFolder)
+
+
+def load_disc_set(project: Path) -> DiscSet:
+    """Read the discs of one create run; ISO images need no manifest."""
+    if not project.is_dir():
+        raise ValueError(f"Not a directory: {project}")
+    images = sorted(project.glob("disc_*.iso"))
+    others = [path for path in project.glob("disc_*") if path not in images]
+    manifest = project / MANIFEST
+    if images and others:
+        raise ValueError(f"Both disc folders and ISO images found in {project}")
+    if not images and not others and not manifest.exists():
+        raise ValueError(
+            f"No prepared discs in {project}; use the discs_... folder that create reported"
+        )
+    if not images and not manifest.is_file():
         raise ValueError(f"Incomplete disc set: missing {manifest}; finish/recreate the archive")
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
+        capacity = data.get("capacity_bytes")
+        if capacity is not None and (type(capacity) is not int or capacity <= 0):
+            raise ValueError("invalid disc capacity")
+        if images:
+            for number, image in enumerate(images, 1):
+                if image.name != disc_name(number, True):
+                    raise ValueError(f"missing {disc_name(number, True)}")
+            return DiscSet(images, capacity)
         if data["version"] != 1 or not isinstance(data["discs"], list) or not data["discs"]:
             raise ValueError("unsupported version or empty disc list")
         folders = []
-        single = len(data["discs"]) == 1 and data["discs"][0].get("directory") == SINGLE_DISC
-        names = _expected_names(len(data["discs"]), single)
-        for item, name in zip(data["discs"], names, strict=True):
-            if item["directory"] != name:
+        for number, item in enumerate(data["discs"], 1):
+            if item["directory"] != disc_name(number):
                 raise ValueError("invalid disc sequence")
             if (
                 not isinstance(item["volume_label"], str)
@@ -228,7 +261,7 @@ def load_disc_set(discs_dir: Path) -> list[DiscFolder]:
                 raise ValueError("invalid disc metadata")
             folders.append(
                 DiscFolder(
-                    discs_dir / item["directory"],
+                    project / item["directory"],
                     item["volume_label"],
                     item["publisher"],
                     item["rock_ridge"],
@@ -236,11 +269,8 @@ def load_disc_set(discs_dir: Path) -> list[DiscFolder]:
                     item["signature"],
                 )
             )
-        actual = set(discs_dir.glob("disc_*"))
-        if (discs_dir / SINGLE_DISC).exists():
-            actual.add(discs_dir / SINGLE_DISC)
-        if actual != {folder.root for folder in folders}:
+        if set(others) != {folder.root for folder in folders}:
             raise ValueError("missing or unexpected disc folders")
-        return folders
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid disc set manifest {manifest}: {exc}") from exc
+        return DiscSet(folders, capacity)
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        raise ValueError(f"Invalid disc set {project}: {exc}") from exc

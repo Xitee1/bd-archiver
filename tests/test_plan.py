@@ -10,9 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bd_archive.archive.content_dates import ContentDate
+from bd_archive.archive.labels import label_range, parse_label
 from bd_archive.archive.plan import (
     STRATEGIES,
     Unit,
+    disc_selection,
     disorder,
     grouping,
     make_units,
@@ -333,6 +335,7 @@ class FilesystemTests(unittest.TestCase):
             ["--order-by", "name"],
             ["--max-free", "5"],
             ["--attach", "info.txt"],
+            ["--show-all-discs"],
         ):
             messages = io.StringIO()
             with (
@@ -411,6 +414,39 @@ class FilesystemTests(unittest.TestCase):
         self.assertEqual(order_consistency(0.29), 71)
         self.assertEqual(order_consistency(1.0), 0)
         self.assertEqual(order_consistency(1.5), 0)
+
+    def test_disc_selection_parser(self):
+        for value, expected in (
+            ("5", [5]),
+            ("3,5", [3, 5]),
+            ("5, 3, 3", [3, 5]),
+            ("1-3", [1, 2, 3]),
+            ("1 - 2,4", [1, 2, 4]),
+        ):
+            self.assertEqual(disc_selection(value, 5), expected)
+        for value in ("0", "6", "4-6", "3-1", "a", "1,,2", "-2", ""):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expected disc"):
+                disc_selection(value, 5)
+
+    def test_labels_count_from_disc_one(self):
+        self.assertEqual(parse_label("BD_{0099}").at(1), "BD_0099")
+        self.assertEqual(parse_label("BD_{0099}").at(2), "BD_0100")
+        self.assertEqual(parse_label("{9}-Copy").at(2), "10-Copy")
+        self.assertEqual(parse_label("Photos-2026").at(3), "Photos-2026")
+        self.assertEqual(label_range(["Copy", "Copy"]), "Copy")
+        self.assertEqual(label_range(["BD_1", "BD_2", "BD_3"]), "BD_1 to BD_3")
+        for value in (
+            "",
+            "BD {1}",
+            "{1}_{2}",
+            "BD_{x}",
+            "_BD",
+            "Grüße",
+            "x" * 33,
+            "x" * 30 + "{1}",
+        ):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "expected"):
+                parse_label(value)
 
     def test_grouping_parser(self):
         self.assertEqual(grouping("depth:1"), 1)

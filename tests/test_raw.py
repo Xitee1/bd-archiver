@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from bd_archive.archive.disc_folder import load_disc_set
 from bd_archive.archive.raw import raw_par2_sizing, scan_raw_source, write_raw_checksums
 from bd_archive.archive.sizing import disc_write_bytes
 from bd_archive.cli import build_parser
@@ -98,18 +99,14 @@ class RawValidationTests(unittest.TestCase):
                 cmd_create(self.args(*options))
             deps.assert_not_called()
 
-    def test_rejects_overlapping_paths_and_stale_isos(self):
-        output = self.root / "output"
-        (output / "images").mkdir(parents=True)
-        (output / "images" / "disc_0001.iso").write_bytes(b"old image")
-        for options in ([], ["-o", str(self.source / "out")], ["-w", str(self.source)]):
+    def test_rejects_overlapping_paths(self):
+        for options in (["-o", str(self.source / "out")], ["-w", str(self.source)]):
             with (
                 self.subTest(options=options),
                 contextlib.redirect_stdout(io.StringIO()),
                 self.assertRaises(SystemExit),
             ):
                 cmd_create(self.args(*options))
-        self.assertEqual((output / "images/disc_0001.iso").read_bytes(), b"old image")
 
     def test_inventory_rejects_unsupported_entries(self):
         for name, kind in (
@@ -257,7 +254,7 @@ class RawValidationTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()),
         ):
             cmd_create(args)
-        prompt.assert_called_once_with("Create this disc?", default_yes=False)
+        prompt.assert_called_once_with("Create 1 disc?", default_yes=False)
         readme.assert_not_called()
         hash_file.assert_not_called()
         recovery.assert_not_called()
@@ -268,22 +265,29 @@ class RawValidationTests(unittest.TestCase):
         iso = self.root / "disc_0001.iso"
         iso.write_bytes(b"x" * 100)
         args = argparse.Namespace(
+            label=None,
             skip_fit_check=False,
             no_verify=True,
             speed=None,
             write_timeout=DEFAULT_WRITE_TIMEOUT,
             buffer=DEFAULT_RING_BUFFER,
         )
-        for count, capacity, succeeds in ((1, 65536, True), (1, 32767, False), (2, 65536, False)):
+        # A set accepts partly filled discs on the planned media, not on larger ones.
+        for count, capacity, planned, succeeds in (
+            (1, 65536, 32768, True),
+            (1, 32767, 32768, False),
+            (2, 65536, 32768, False),
+            (2, 65536, 65536, True),
+        ):
             drive = Mock(device="/dev/fake")
             with (
-                self.subTest(count=count, capacity=capacity),
+                self.subTest(count=count, capacity=capacity, planned=planned),
                 patch("bd_archive.commands.burn.prompt_disc"),
                 patch("bd_archive.commands.burn.detect_disc_capacity", return_value=capacity),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 if succeeds:
-                    _burn_one_disc(args, self.root, iso, 1, count, drive, 32768)
+                    _burn_one_disc(args, self.root, iso, "Test", 1, count, drive, planned)
                     drive.burn.assert_called_once_with(
                         iso,
                         None,
@@ -292,7 +296,7 @@ class RawValidationTests(unittest.TestCase):
                     )
                 else:
                     with self.assertRaises(SystemExit):
-                        _burn_one_disc(args, self.root, iso, 1, count, drive, 32768)
+                        _burn_one_disc(args, self.root, iso, "Test", 1, count, drive, planned)
                     drive.burn.assert_not_called()
 
 
@@ -380,6 +384,10 @@ class RawIntegrationTests(unittest.TestCase):
             ]
         )
 
+    def project(self):
+        (project,) = self.output.iterdir()
+        return project
+
     def unpack(self, iso, name="restored"):
         restored = self.root / name
         restored.mkdir()
@@ -394,9 +402,11 @@ class RawIntegrationTests(unittest.TestCase):
         before = scan_raw_source(self.source)
         self.create("--attach", self.info)
         self.assertFalse((self.output / ".bd-archive-work").exists())
-        self.assertEqual(list(self.output.iterdir()), [self.output / "images"])
+        self.assertEqual(
+            {p.name for p in self.project().iterdir()}, {"disc_0001.iso", "manifest.json"}
+        )
         self.assertEqual(unchanged(scan_raw_source(self.source)), unchanged(before))
-        restored = self.unpack(self.output / "images/disc_0001.iso")
+        restored = self.unpack(self.project() / "disc_0001.iso")
         self.assertEqual(
             {p.name for p in restored.iterdir()},
             {"Media", self.info.name, "README.txt", ".bd-archive"},
@@ -478,7 +488,7 @@ class RawIntegrationTests(unittest.TestCase):
             result.stdout,
             r"Redundancy\s+: 5% of the data \(fixed\)\n.*Fill free space\s+: disabled\n",
         )
-        iso = self.output / "images/disc_0001.iso"
+        iso = self.project() / "disc_0001.iso"
         self.assertLess(iso.stat().st_size, 2_000_000)
         exact = self.redundancy(iso, "exact")
         self.assertGreaterEqual(exact, 5)
@@ -491,7 +501,7 @@ class RawIntegrationTests(unittest.TestCase):
                 rf"Redundancy\s+: {minimum}% of the data \(fixed\)\n"
                 r".*Fill free space\s+: enabled \(--fill-recovery\)\n",
             )
-            iso = self.output / "images/disc_0001.iso"
+            iso = self.project() / "disc_0001.iso"
             self.assertGreater(iso.stat().st_size, 8_900_000)
             self.assertLessEqual(disc_write_bytes(iso.stat().st_size), 10_000_000 - DISC_END_MARGIN)
             # The preview shows exactly the recovery that creation writes.
@@ -543,7 +553,7 @@ class RawIntegrationTests(unittest.TestCase):
         for options in (["-r", "none"], ["-r", "0", "--fill-recovery"]):
             self.output = self.root / f"fits-{options[1]}"
             result = self.create("-b", capacity, *options)
-            iso = self.output / "images/disc_0001.iso"
+            iso = self.project() / "disc_0001.iso"
             self.assertLessEqual(disc_write_bytes(iso.stat().st_size), capacity - DISC_END_MARGIN)
             self.assertGreater(disc_write_bytes(iso.stat().st_size), capacity - 2 * MiB)
             readme = (self.unpack(iso, f"readme-{options[1]}") / "README.txt").read_text()
@@ -633,7 +643,7 @@ class RawIntegrationTests(unittest.TestCase):
             cmd_create(self.args("-y", "--attach", str(self.info)))
         hash_file.assert_not_called()
         self.assertIn("reflinked 0 B; hardlinked 0 B; copied", messages.getvalue())
-        disc = self.output / "disc"
+        disc = self.project() / "disc_0001"
         self.assertNotEqual(
             (disc / "Media" / self.movie).stat().st_ino, (self.source / self.movie).stat().st_ino
         )
@@ -655,7 +665,7 @@ class RawIntegrationTests(unittest.TestCase):
             "Source unchanged: the next run plans these units again.", messages.getvalue()
         )
         self.assertEqual(unchanged(scan_raw_source(self.source)), unchanged(before))
-        disc = self.output / "disc"
+        disc = self.project() / "disc_0001"
         archived = {p.name for p in (disc / "Media").iterdir()}
         self.assertTrue(archived)
         self.assertLess(len(archived), len(list(self.source.iterdir())))
@@ -668,7 +678,7 @@ class RawIntegrationTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as messages,
         ):
             cmd_create(self.args("--attach", str(self.info)))
-        disc = self.output / "disc"
+        disc = self.project() / "disc_0001"
         archived = {p.name for p in (disc / "Media").iterdir()}
         self.assertIn(
             f"Removed {len(archived)} archived units from the source", messages.getvalue()
@@ -679,6 +689,120 @@ class RawIntegrationTests(unittest.TestCase):
         self.assertTrue(self.info.exists())
         self.assertEqual((disc / self.info.name).read_text(), "Attached to every disc")
         self.cli("verify", disc)
+
+    def videos(self, count=6):
+        """A source of folders of which two share a disc of 10 MB."""
+        self.source = self.root / "videos"
+        for number in range(1, count + 1):
+            folder = self.source / f"{number}"
+            folder.mkdir(parents=True)
+            (folder / "video").write_bytes(os.urandom(3_500_000))
+
+    def run_create(self, *options, answers):
+        """Create with typed answers; every answer must be used."""
+        answers = iter(answers)
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            return next(answers)
+
+        with (
+            patch("builtins.input", side_effect=answer),
+            contextlib.redirect_stdout(io.StringIO()) as messages,
+        ):
+            cmd_create(self.args(*options))
+        self.assertEqual(list(answers), [])
+        return prompts, messages.getvalue()
+
+    def test_creates_selected_discs_exactly_as_listed(self):
+        self.videos()
+        prompts, text = self.run_create(
+            "--show-all-discs", "--label", "BD_{0099}", answers=["2-3", "y", "n"]
+        )
+        self.assertIn("Select discs [1-3]", prompts[0])
+        self.assertIn("Create 2 discs?", prompts[1])
+        self.assertIn("Remove the 4 archived units", prompts[2])
+        self.assertRegex(
+            text,
+            r"Disc 2: 2 units, 6\.7 MiB data, .* free, .* recovery\n"
+            r".*\d{4}-\d\d-\d\d +3\.3 MiB  3\n.* 4\n.*Disc 3: 2 units",
+        )
+        self.assertEqual(text.count("Same discs as plan 1"), 2)
+        self.assertRegex(text, r"Volume labels\s+: BD_0099 to BD_0100")
+        self.assertRegex(text, r"Transfer method: (reflink|hardlink)\n")
+        discs = load_disc_set(self.project())
+        self.assertEqual([d.volume_label for d in discs.discs], ["BD_0099", "BD_0100"])
+        self.assertEqual(discs.capacity, 10_000_000)
+        self.assertEqual(
+            [{p.name for p in (d.root / "Media").iterdir()} for d in discs.discs],
+            [{"3", "4"}, {"5", "6"}],
+        )
+        for disc in discs.discs:
+            self.cli("verify", disc.root)
+        self.assertEqual(len(list(self.source.iterdir())), 6)
+
+    def test_yes_skips_only_the_confirmation(self):
+        self.videos(4)
+        prompts, _ = self.run_create("-y", answers=[""])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("Select discs [1-2]", prompts[0])
+        self.assertEqual(len(load_disc_set(self.project()).discs), 1)
+        # Without an answer to the selection, nothing is created.
+        self.output = self.root / "unanswered"
+        with (
+            patch("builtins.input", side_effect=EOFError),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(EOFError),
+        ):
+            cmd_create(self.args("-y"))
+        self.assertFalse(self.output.exists())
+
+    def test_plan_is_asked_when_plans_differ_after_the_first_disc(self):
+        # In order: 1+2, 3, 4+5; packed: 1+2, 3+5, 4 needs no extra disc either.
+        self.source = self.root / "differing"
+        for name, size in (("1", 4), ("2", 4), ("3", 6), ("4", 7), ("5", 2), ("6", 1)):
+            (self.source / name).mkdir(parents=True)
+            (self.source / name / "video").write_bytes(os.urandom(size * 1_000_000))
+        prompts, text = self.run_create("--show-all-discs", "-y", answers=["9", "3", "x", "q"])
+        self.assertIn("Select plan [1-3]", prompts[0])
+        self.assertIn("Choose a listed plan number", text)
+        self.assertIn("Invalid selection", text)
+        self.assertIn("Cancelled; nothing was created.", text)
+        self.assertFalse(self.output.exists())
+
+    def test_interrupted_run_keeps_only_finished_discs(self):
+        from bd_archive.tools import par2
+
+        create_disc = par2.create_disc
+        for iso in (False, True):
+            self.output = self.root / f"interrupted-{iso}"
+            self.videos() if not iso else None
+            before = scan_raw_source(self.source)
+            calls = []
+
+            def interrupt(root, *args, calls=calls, **kwargs):
+                calls.append(root)
+                if len(calls) == 3:
+                    raise KeyboardInterrupt
+                create_disc(root, *args, **kwargs)
+
+            with (
+                self.subTest(iso=iso),
+                patch("bd_archive.commands.create_raw.par2.create_disc", side_effect=interrupt),
+                patch("builtins.input", side_effect=["1-3"]),
+                contextlib.redirect_stdout(io.StringIO()) as messages,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                cmd_create(self.args("-y", *(["--iso"] if iso else [])))
+            self.assertIn("Stopped after 2 of 3 discs", messages.getvalue())
+            self.assertEqual(len(load_disc_set(self.project()).discs), 2)
+            suffix = ".iso" if iso else ""
+            self.assertEqual(
+                {p.name for p in self.project().iterdir()},
+                {f"disc_0001{suffix}", f"disc_0002{suffix}", "manifest.json"},
+            )
+            self.assertEqual(unchanged(scan_raw_source(self.source)), unchanged(before))
 
 
 if __name__ == "__main__":
