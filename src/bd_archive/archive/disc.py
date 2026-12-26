@@ -1,6 +1,7 @@
 import contextlib
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from bd_archive.constants import POST_BURN_MOUNT_TIMEOUT
@@ -60,7 +61,7 @@ def loop_mounted(iso_path: Path, prefix: str = "bd-iso-"):
     dio = DiscIO(loop_dev)
     mount_dir = Path(tempfile.mkdtemp(prefix=prefix))
     try:
-        mounted, mount_err = dio.mount(mount_dir)
+        mounted, mount_err = dio.mount(mount_dir, from_iso=True)
         if mounted is None:
             raise LoopMountError(
                 f"Could not mount {iso_path}" + (f": {mount_err}" if mount_err else "")
@@ -192,18 +193,36 @@ def wait_for_burned_disc(
         time.sleep(1)
 
 
+@dataclass(frozen=True)
+class UnmountError:
+    mountpoint: str
+
+
+def log_mount_error(message: str, error: str | UnmountError):
+    if isinstance(error, UnmountError):
+        log.error(
+            f"Could not mount disc: it is already mounted at {error.mountpoint} "
+            "and could not be unmounted"
+        )
+        log.info("Close the programs that use it, or take the disc out and insert it again.")
+        return
+    log.error(message)
+    if error:
+        log.error(f"  {error}")
+
+
 class DiscIO:
     def __init__(self, device: str):
         self.device = device
 
-    def mount(self, preferred_dir: Path) -> tuple[Path | None, str]:
-        """Mount the disc read-only. Returns (mount_path, error_message).
+    def mount(
+        self, preferred_dir: Path, *, from_iso: bool = False
+    ) -> tuple[Path | None, str | UnmountError]:
+        """Mount the disc read-only. Returns (mount_path, error).
 
-        mount_path is None on failure; error_message is empty on success
-        and carries diagnostic text from the failing backend(s) on
-        failure (both are concatenated when udisksctl fallback also
-        fails — useful for telling apart "no permission" vs "no medium"
-        vs "wrong fs type").
+        Release an existing drive mount first. A failed unmount is
+        reported separately from the normal mount diagnostics. ISO
+        inputs use their own newly created loop device.
 
         Tries plain `mount` first (works if the user has permission via
         fstab or sudoers NOPASSWD). Falls back to `udisksctl mount`,
@@ -214,13 +233,26 @@ class DiscIO:
         Never uses interactive sudo: an unattended verify pass shouldn't
         block on a password prompt.
         """
+        device = self.device
+        if not from_iso:
+            device = str(Path(device).resolve())
+            existing = mount_tool.mountpoint(device)
+            if existing is not None:
+                try:
+                    released = udisks.is_available() and udisks.unmount(device)
+                except OSError:
+                    released = False
+                if not released:
+                    return None, UnmountError(existing)
+                log.info(f"Disc is already mounted at {existing}, unmounting it")
+
         preferred_dir.mkdir(parents=True, exist_ok=True)
-        ok, err1 = mount_tool.mount(self.device, preferred_dir)
+        ok, err1 = mount_tool.mount(device, preferred_dir)
         if ok:
             return preferred_dir, ""
 
         if udisks.is_available():
-            mount_path, err2 = udisks.mount(self.device)
+            mount_path, err2 = udisks.mount(device)
             if mount_path is not None:
                 return Path(mount_path), ""
             return None, f"mount: {err1} | udisksctl: {err2}"
@@ -228,23 +260,18 @@ class DiscIO:
 
     def mount_with_retry(
         self, preferred_dir: Path, timeout: int = POST_BURN_MOUNT_TIMEOUT
-    ) -> tuple[Path | None, str]:
+    ) -> tuple[Path | None, str | UnmountError]:
         """Poll the device until it is mountable or timeout expires.
 
         Useful right after a burn, where the drive needs a few seconds
-        to finalise the disc and re-read the TOC. Returns the same
-        (mount_path, error_message) tuple as `mount()` — on timeout the
-        message is from the last mount attempt.
+        to finalise the disc and re-read the TOC. A failed unmount goes
+        straight to the caller's interactive retry.
         """
         deadline = time.monotonic() + timeout
-        last_err = ""
         while True:
             mounted, err = self.mount(preferred_dir)
-            if mounted is not None:
-                return mounted, ""
-            last_err = err
-            if time.monotonic() >= deadline:
-                return None, last_err
+            if mounted is not None or isinstance(err, UnmountError) or time.monotonic() >= deadline:
+                return mounted, err
             time.sleep(1)
 
     def umount(self, mount_path: Path):

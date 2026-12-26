@@ -131,6 +131,11 @@ The error names the conflicting relative paths before archive/recovery creation.
   replaced. Verify and eject use the drive where the disc was found.
   `--no-close-tray` suppresses `eject -t` on the burner and is rejected with
   `--no-verify`. Behavior does not depend on the number of drives.
+- For drive input, `DiscIO.mount` checks `/proc/self/mountinfo` by block device
+  number. If the selected disc is mounted, `extract`, `verify` and the post-burn
+  check first unmount it with `udisksctl` without prompting. A failed unmount
+  reports the mount point and leaves the existing mount alone. Folder inputs
+  and ISO loop mounts skip this check.
 - `extract -i/--input` accepts individual raw or DAR folders, project folders
   or ISO files (`--iso` remains an alias). Only ISO inputs need `udisksctl`.
   `--pack-with` likewise accepts an individual DAR folder or ISO.
