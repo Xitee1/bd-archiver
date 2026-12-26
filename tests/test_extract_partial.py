@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from bd_archive.commands import extract
-from bd_archive.constants import MISSING_FILES_NAME
+from bd_archive.constants import EXTRACT_MARKER_NAME, MISSING_FILES_NAME
 from bd_archive.tools import dar
 
 HEADER = "# bd-archive: missing-files manifest"
@@ -253,9 +253,8 @@ class ArchiveCatalogTests(unittest.TestCase):
         self.assertTrue(any(p.stat().st_size > 0 for p in out.iterdir()))
 
 
-@unittest.skipUnless(shutil.which("dar"), "dar is not installed")
-class PartialFolderTests(unittest.TestCase):
-    """Files in folders whose own entry is on a slice that was not supplied."""
+class _DiscSetCase(unittest.TestCase):
+    """Archives a source folder and restores it from chosen discs."""
 
     SLICE = 1024 * 1024
     FILE = 300 * 1024
@@ -289,15 +288,17 @@ class PartialFolderTests(unittest.TestCase):
             path.chmod((modes or {}).get(rel, 0o755))
             os.utime(path, (1_000_000_000, 1_000_000_000))
 
-    def create(self):
+    def create(self, gen=1):
         """Archive the source; returns the slice number of every entry."""
         archive = self.root / "archive"
-        archive.mkdir()
+        archive.mkdir(exist_ok=True)
+        base = archive / f"A-gen{gen}"
+        reference = archive / f"A-gen{gen - 1}-catalog" if gen > 1 else None
         with _quiet():
-            dar.create_sliced(archive / "A-gen1", self.src, self.SLICE, "none", None)
-            dar.isolate_catalog(archive / "A-gen1")
+            dar.create_sliced(base, self.src, self.SLICE, "none", None, ref_catalog=reference)
+            dar.isolate_catalog(base)
         listing = subprocess.run(
-            ["dar", "-l", str(archive / "A-gen1-catalog"), "-Q", "-Tslice"],
+            ["dar", "-l", f"{base}-catalog", "-Q", "-Tslice"],
             capture_output=True,
             text=True,
             check=True,
@@ -307,14 +308,15 @@ class PartialFolderTests(unittest.TestCase):
             if m := re.match(r"(\d+)(?:-(\d+))?\t.*[a-z-][-rwxsStT]{9} (.+)$", line):
                 slices[m[3]] = set(range(int(m[1]), int(m[2] or m[1]) + 1))
         self.last = max(max(s) for s in slices.values())
-        self.assertEqual(self.last, len(list(archive.glob("A-gen1.[0-9]*.dar"))))
+        self.assertEqual(self.last, len(list(archive.glob(f"A-gen{gen}.[0-9]*.dar"))))
         return slices
 
-    def disc(self, number):
-        folder = self.root / f"disc_{number:04d}" / "A-gen1"
-        folder.mkdir(parents=True)
-        shutil.copy2(self.root / "archive" / f"A-gen1.{number:04d}.dar", folder)
-        shutil.copy2(self.root / "archive" / f"A-gen1.{number:04d}.dar.sha512", folder)
+    def disc(self, number, gen=1):
+        folder = self.root / f"gen{gen}" / f"disc_{number:04d}" / f"A-gen{gen}"
+        if not folder.exists():
+            folder.mkdir(parents=True)
+            shutil.copy2(self.root / "archive" / f"A-gen{gen}.{number:04d}.dar", folder)
+            shutil.copy2(self.root / "archive" / f"A-gen{gen}.{number:04d}.dar.sha512", folder)
         return str(folder.parent)
 
     def extract(self, *numbers):
@@ -344,6 +346,11 @@ class PartialFolderTests(unittest.TestCase):
             elif line and not line.startswith("#"):
                 current.append(line)
         return files, folders
+
+
+@unittest.skipUnless(shutil.which("dar"), "dar is not installed")
+class PartialFolderTests(_DiscSetCase):
+    """Files in folders whose own entry is on a slice that was not supplied."""
 
     def check(self, slices, supplied):
         """Everything stored on the supplied slices is back, the rest reported."""
@@ -398,8 +405,6 @@ class PartialFolderTests(unittest.TestCase):
         for middle in range(2, self.last):
             with self.subTest(middle=middle):
                 self.out = self.root / f"out-{middle}"
-                for stale in self.root.glob("disc_*"):
-                    stale.rename(self.root / f"used-{middle}-{stale.name}")
                 self.extract(middle, self.last)
                 self.check(slices, [middle, self.last])
                 supplied = {middle, self.last}
@@ -421,6 +426,317 @@ class PartialFolderTests(unittest.TestCase):
             result = dar.extract(gen2, self.out, overwrite=True)
         self.assertEqual(result.returncode, 0)
         self.assertEqual([p.name for p in self.out.iterdir()], ["new.txt"])
+
+
+class _FurtherRunCase(_DiscSetCase):
+    def age_files(self):
+        """Files are told apart by size and mtime in seconds."""
+        for path in self.src.rglob("*"):
+            if path.is_file():
+                os.utime(path, (1_100_000_000, 1_100_000_000))
+
+    def run_extract(self, *discs, code=1, catalogs=(1,), first=False):
+        """Restore `(generation, disc)` pairs. Only the first run may ask."""
+        args = argparse.Namespace(
+            iso=[self.disc(number, gen) for gen, number in discs],
+            device=None,
+            output=str(self.out),
+            workdir=None,
+            catalog=[
+                str(self.root / "archive" / f"A-gen{gen}-catalog.0001.dar") for gen in catalogs
+            ],
+        )
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                extract,
+                "prompt_yn",
+                **({"return_value": True} if first else {"side_effect": AssertionError}),
+            ),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+        ):
+            try:
+                extract.cmd_extract(args)
+                stop = 0
+            except SystemExit as exc:
+                stop = exc.code
+        self.assertEqual(stop, code, output.getvalue())
+        self.assertFalse((self.out / ".bd-archive-work" / "replace").exists())
+        return output.getvalue()
+
+    def state(self):
+        """Content, inode, mode and times of everything restored."""
+        found = {}
+        for path in self.out.rglob("*"):
+            if path.name in (MISSING_FILES_NAME, EXTRACT_MARKER_NAME) or (
+                ".bd-archive-work" in path.parts
+            ):
+                continue
+            st = path.lstat()
+            data = path.read_bytes() if path.is_file() else None
+            found[str(path.relative_to(self.out))] = (data, st.st_ino, st.st_mode, st.st_mtime_ns)
+        return found
+
+
+@unittest.skipUnless(shutil.which("dar"), "dar is not installed")
+class FurtherRunTests(_FurtherRunCase):
+    """A run into the output of earlier runs only adds to it."""
+
+    def build(self):
+        """Nested and read-only folders on at least five discs."""
+        for folder in ("a", "a/b", "a/.hidden", "z"):
+            self.add(folder, 4)
+        self.add("a/b/c", 8)
+        self.age_files()
+        self.finish_folders({"a/b": 0o750, "a/b/c": 0o555, "z": 0o555})
+        slices = self.create()
+        self.assertGreaterEqual(self.last, 5)
+        return slices
+
+    def check_union(self, slices, runs, before):
+        """The output holds what the discs of all runs hold, unchanged where
+        the last run had no data; the report names exactly the other files,
+        and every folder without its attributes."""
+        now = self.state()
+        files, folders = self.report() if (self.out / MISSING_FILES_NAME).exists() else ([], [])
+        for rel, needed in slices.items():
+            source, target = self.src / rel, self.out / rel
+            complete = any(needed <= set(run) for run in runs)
+            if source.is_dir():
+                self.assertEqual(target.stat().st_mode, source.stat().st_mode, rel)
+                self.assertEqual(target.stat().st_mtime, source.stat().st_mtime, rel)
+                if "user.bd-archive-test" not in os.listxattr(target):
+                    self.assertIn(rel, folders)
+                continue
+            self.assertEqual(rel in files, not complete, rel)
+            if complete:
+                self.assertEqual(target.read_bytes(), source.read_bytes(), rel)
+                self.assertEqual(target.stat().st_mtime_ns, source.stat().st_mtime_ns, rel)
+            if not needed <= set(runs[-1]) and rel in before:
+                self.assertEqual(now[rel], before[rel], rel)
+        self.assertEqual(len(files) + len(folders), len(set(files + folders)))
+
+    def check_runs(self, *middles):
+        slices = self.build()
+        runs = []
+        before = {}
+        for middle in middles:
+            run = [middle, self.last]
+            runs.append(run)
+            self.run_extract(*((1, n) for n in run), first=len(runs) == 1)
+            self.check_union(slices, runs, before)
+            before = self.state()
+        return slices
+
+    def test_later_disc_first(self):
+        slices = self.check_runs(3, 2)
+        self.assertTrue(any(needed == {3} for needed in slices.values()))
+
+    def test_earlier_disc_first(self):
+        self.check_runs(2, 3)
+
+    def test_three_runs(self):
+        self.check_runs(3, 2, 4)
+
+    def test_same_disc_again(self):
+        self.check_runs(3, 3)
+
+    def test_file_cut_off_by_an_earlier_run_is_completed(self):
+        slices = self.build()
+        split = [rel for rel, needed in slices.items() if needed == {2, 3}]
+        self.assertTrue(split)
+        self.run_extract((1, 2), (1, self.last), first=True)
+        cut = self.out / split[0]
+        self.assertGreater(cut.stat().st_size, 0)
+        self.assertLess(cut.stat().st_size, self.FILE)
+        self.run_extract((1, 4), (1, self.last))
+        self.assertIn(split[0], self.report()[0])
+        self.run_extract((1, 2), (1, 3), (1, self.last))
+        self.assertEqual(cut.read_bytes(), (self.src / split[0]).read_bytes())
+        self.assertNotIn(split[0], self.report()[0])
+
+    def test_remaining_discs_complete_the_output(self):
+        slices = self.build()
+        self.run_extract((1, 3), (1, self.last), first=True)
+        rest = list(range(1, self.last + 1))
+        self.run_extract(*((1, n) for n in rest), code=0, catalogs=())
+        self.check_union(slices, [rest], {})
+        self.assertFalse((self.out / MISSING_FILES_NAME).exists())
+        # Every file is there: a run with one disc keeps and does not list them.
+        before = self.state()
+        self.run_extract((1, 3), (1, self.last))
+        self.check_union(slices, [rest, [3, self.last]], before)
+
+    def test_first_disc_without_the_last_adds_to_a_later_one(self):
+        slices = self.build()
+        self.run_extract((1, 3), (1, self.last), first=True)
+        before = self.state()
+        self.run_extract((1, 1), (1, 2))
+        kept = [rel for rel, needed in slices.items() if needed == {3} and rel in before]
+        self.assertTrue(kept)
+        after = self.state()
+        for rel in kept:
+            self.assertEqual(after[rel][0], before[rel][0], rel)
+        files, folders = self.report()
+        for rel, needed in slices.items():
+            if (self.src / rel).is_file():
+                there = needed <= {1, 2} or needed <= {3, self.last}
+                self.assertEqual(rel in files, not there, rel)
+            elif "user.bd-archive-test" not in os.listxattr(self.out / rel):
+                self.assertIn(rel, folders)
+
+    def test_damaged_file_is_replaced(self):
+        slices = self.build()
+        self.run_extract((1, 3), (1, self.last), first=True)
+        rel = next(rel for rel, needed in slices.items() if needed == {3})
+        target = self.out / rel
+        mtime = target.stat().st_mtime_ns
+        target.parent.chmod(0o755)
+        target.write_bytes(os.urandom(self.FILE))
+        os.utime(target, ns=(mtime, mtime))
+        self.run_extract((1, 3), (1, self.last))
+        self.assertEqual(target.read_bytes(), (self.src / rel).read_bytes())
+        # Visibly damaged, but its disc is not there: kept and listed.
+        target.write_bytes(b"short")
+        self.run_extract((1, 2), (1, self.last))
+        self.assertEqual(target.read_bytes(), b"short")
+        self.assertIn(rel, self.report()[0])
+
+    def test_cancelled_run_keeps_earlier_files(self):
+        slices = self.build()
+        self.run_extract((1, 3), (1, self.last), first=True)
+        before = self.state()
+        is_complete = extract._is_complete
+        calls = []
+
+        def cancel(path, entry):
+            """Cancel while dar runs and one file has been replaced."""
+            if "replace" in path.parts:
+                calls.append(path)
+                if len(calls) == 2:
+                    raise KeyboardInterrupt
+            return is_complete(path, entry)
+
+        with (
+            mock.patch.object(extract, "_is_complete", cancel),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.run_extract((1, 3), (1, self.last))
+        self.assertEqual(len(calls), 2)
+        self.assertFalse((self.out / ".bd-archive-work" / "replace").exists())
+        after = self.state()
+        self.assertEqual(after.keys(), before.keys())
+        for rel in before:
+            self.assertEqual(after[rel][0], before[rel][0], rel)
+            self.assertEqual(after[rel][2:], before[rel][2:], rel)
+        # The slices of the cancelled run are still staged.
+        self.run_extract((1, 2), (1, self.last))
+        self.check_union(slices, [[2, 3, self.last]], {})
+
+
+@unittest.skipUnless(shutil.which("dar"), "dar is not installed")
+class FurtherRunChainTests(_FurtherRunCase):
+    """The same with two generations."""
+
+    def setUp(self):
+        super().setUp()
+        self.add("d", 12)
+        self.add("ro", 3)
+        (self.src / "d" / "empty").touch()
+        self.age_files()
+        self.finish_folders({"ro": 0o555})
+        first = self.create()
+        self.last1 = self.last
+        self.gone, self.mode_only, *self.changed = (r for r in first if r.startswith("d/f"))
+        self.old = {rel: (self.src / rel).read_bytes() for rel in self.changed}
+        (self.src / self.gone).unlink()
+        (self.src / self.mode_only).chmod(0o600)
+        os.setxattr(self.src / "d" / "empty", "user.later", b"1")
+        for rel in self.changed:
+            (self.src / rel).write_bytes(os.urandom(self.FILE))
+        self.second = self.create(2)
+        self.last2 = self.last
+        self.all1 = [(1, n) for n in range(1, self.last1 + 1)]
+        self.all2 = [(2, n) for n in range(1, self.last2 + 1)]
+        self.assertGreaterEqual(self.last2, 3)
+
+    def assert_final(self, only_in_gen2=()):
+        """The output equals the source after the second generation, except
+        for permissions and attributes that only generation 2 has."""
+        for source in self.src.rglob("*"):
+            rel = str(source.relative_to(self.src))
+            target = self.out / rel
+            self.assertEqual(target.stat().st_mtime_ns, source.stat().st_mtime_ns, rel)
+            if rel not in only_in_gen2:
+                self.assertEqual(target.stat().st_mode, source.stat().st_mode, rel)
+            if source.is_file():
+                self.assertEqual(target.read_bytes(), source.read_bytes(), rel)
+                if rel not in only_in_gen2:
+                    self.assertEqual(os.listxattr(target), os.listxattr(source), rel)
+        self.assertEqual(
+            self.state().keys(), {str(p.relative_to(self.src)) for p in self.src.rglob("*")}
+        )
+
+    def test_newer_generation_stays_when_its_disc_is_missing(self):
+        self.run_extract(*self.all1, *self.all2, code=0, catalogs=())
+        self.assert_final()
+        before = self.state()
+        # Generation 1 with all discs, generation 2 only with its catalog.
+        self.run_extract(*self.all1, code=0, catalogs=(1, 2))
+        self.assert_final([self.mode_only, "d/empty"])
+        after = self.state()
+        for rel in self.changed:
+            self.assertEqual(after[rel], before[rel], rel)
+        # Generation 2 only in part: what it could not change is listed.
+        self.run_extract(*self.all1, (2, self.last2), catalogs=(1, 2))
+        files, _ = self.report()
+        self.assertLessEqual(set(files), {self.mode_only, "d/empty"})
+        self.assert_final(files)
+
+    def test_older_generation_alone_stops_before_any_change(self):
+        self.run_extract(*self.all1, *self.all2, code=0, catalogs=())
+        before = self.state()
+        output = self.run_extract(*self.all1, catalogs=(1,))
+        self.assertIn("Insert disc 1 of Gen 2", output)
+        self.assertEqual(self.state(), before)
+        self.assertEqual((self.out / EXTRACT_MARKER_NAME).read_text(), "A\ngeneration 2\n")
+
+    def test_second_generation_on_top_of_the_first(self):
+        self.run_extract(*self.all1, code=0, catalogs=())
+        for rel in self.changed:
+            self.assertEqual((self.out / rel).read_bytes(), self.old[rel], rel)
+        self.run_extract(*self.all2, code=0, catalogs=())
+        self.assert_final()
+
+    def test_marker_without_a_generation(self):
+        self.run_extract(*self.all1, code=0, catalogs=())
+        (self.out / EXTRACT_MARKER_NAME).write_text("A\n")
+        self.run_extract((1, 2), (1, self.last1))
+        self.run_extract(*self.all2, catalogs=())
+        self.assert_final()
+        self.assertEqual(self.report()[0], [])
+
+    def test_parts_of_both_generations_add_up(self):
+        self.run_extract(*self.all1, code=0, catalogs=())
+        self.run_extract((2, self.last2), catalogs=(1, 2))
+        files, _ = self.report()
+        for rel, needed in self.second.items():
+            if (self.src / rel).is_file():
+                self.assertEqual(rel in files, not needed <= {self.last2}, rel)
+        # The attribute of a complete file is on a missing disc.
+        self.assertEqual(self.second["d/empty"] <= {self.last2}, "d/empty" not in files)
+        self.assertFalse((self.out / self.gone).exists())
+        # The outdated content does not count as complete, with or without
+        # the discs that hold it.
+        self.run_extract((1, 2), (1, self.last1), (2, self.last2), catalogs=(1, 2))
+        self.assertEqual(sorted(self.report()[0]), sorted(files))
+        self.run_extract(*self.all2, catalogs=())
+        self.assert_final()
+        self.assertEqual(self.report()[0], [])
+        self.run_extract(*self.all1, *self.all2, code=0, catalogs=())
+        self.assert_final()
+        self.assertFalse((self.out / MISSING_FILES_NAME).exists())
 
 
 if __name__ == "__main__":

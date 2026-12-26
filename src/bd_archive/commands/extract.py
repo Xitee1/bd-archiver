@@ -1,9 +1,13 @@
 import contextlib
+import dataclasses
+import itertools
 import os
+import re
 import shutil
 import stat
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -489,8 +493,9 @@ def _plan_generation(
     return _GenPlan(gen, basename, catalog_base, nums, contiguous)
 
 
-def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path) -> bool:
-    """Warn about generations whose slice set has holes and ask once.
+def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path, ask: bool) -> bool:
+    """Warn about generations whose slice set has holes and, with `ask`,
+    ask once.
 
     Returns False when the user declines. A complete set (the normal
     case) produces no output at all.
@@ -531,7 +536,7 @@ def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path) -> bool:
                 "pass the isolated catalog via --catalog."
             )
 
-    if not prompt_yn("Restore from the incomplete slice set?", default_yes=False):
+    if ask and not prompt_yn("Restore from the incomplete slice set?", default_yes=False):
         log.info(f"Slices remain in: {staging}")
         log.info("Re-run extract and supply the missing disc(s) as well.")
         return False
@@ -539,7 +544,7 @@ def _confirm_partial_sets(plans: dict[int, _GenPlan], staging: Path) -> bool:
 
 
 def _extract_generation(
-    plan: _GenPlan, staging: Path, output_dir: Path
+    plan: _GenPlan, staging: Path, output_dir: Path, **selection
 ) -> tuple[dar.ExtractResult, bool]:
     """Run dar for one generation; returns the result and whether it
     came from sequential read.
@@ -549,11 +554,10 @@ def _extract_generation(
     sequentially, so a partial set never restores less than its prefix.
 
     Always overwrite (-wa): later generations carry newer file contents
-    than earlier ones, and a re-run into a non-empty output dir (the
-    documented repair path after corruption, or a resume after a crash)
-    must replace existing — possibly stale or truncated — files. Without
-    -wa, dar's overwrite prompt gets auto-answered negatively (no
-    terminal) and silently keeps the old bytes.
+    than earlier ones. Without -wa, dar's overwrite prompt gets
+    auto-answered negatively (no terminal) and silently keeps the old
+    bytes. Files of an earlier run are kept away from this, see
+    _extract_into_earlier(), which limits dar through `selection`.
     """
     res = dar.extract(
         staging / plan.basename,
@@ -561,6 +565,7 @@ def _extract_generation(
         catalog_base=plan.catalog_base,
         overwrite=True,
         sequential=plan.sequential,
+        **selection,
     )
     if res.missing_slice is None or not plan.fallback_sequential:
         return res, plan.sequential
@@ -580,8 +585,291 @@ def _extract_generation(
         catalog_base=plan.catalog_base,
         overwrite=True,
         sequential=True,
+        **selection,
     )
     return res, True
+
+
+def _could_not_open(res: dar.ExtractResult, sequential: bool) -> bool:
+    """Random access gives up on a missing slice only before it writes
+    anything, while opening the archive."""
+    return res.missing_slice is not None and not sequential
+
+
+def _is_complete(path: Path, entry: dar.CatalogEntry) -> bool:
+    """True if `path` is what the catalog describes.
+
+    dar sets the mtime of a file last, after its data passed the CRC check
+    and its attributes were restored. A file cut off at a missing slice
+    keeps the time it was written.
+    """
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.filemode(st.st_mode)[0] != entry.mode[:1]:
+        return False
+    if entry.is_folder:
+        return True
+    same_size = not stat.S_ISREG(st.st_mode) or st.st_size == entry.size
+    return same_size and time.ctime(st.st_mtime_ns // 10**9) == entry.mtime
+
+
+@dataclass(frozen=True)
+class _Earlier:
+    """The output of earlier runs, compared with the catalogs of this one.
+
+    `final` holds the newest known entry of every path and its generation.
+    A complete catalog describes every path of its generation; if the
+    newest one is complete (`fully_known`), all other paths were deleted.
+    `report` holds the lists of the last missing-files.txt.
+    """
+
+    output_dir: Path
+    entries: dict[int, dict[str, dar.CatalogEntry]]
+    final: dict[str, tuple[int, dar.CatalogEntry]]
+    fully_known: bool
+    report: dict[str, list[str]]
+
+    def _is_outdated(self, gen: int, path: str) -> bool:
+        """True if a newer generation changed or deleted what `gen` has."""
+        entry = self.entries[gen][path]
+        final_gen, final = self.final.get(path, (gen + 1, dar.CatalogEntry(removed=True)))
+        if final_gen == gen:
+            return False
+        if entry.removed:
+            return not final.removed
+        if entry.is_folder:
+            return not final.is_folder
+        return final.has_data or (final.mode[:1], final.size, final.mtime) != (
+            entry.mode[:1],
+            entry.size,
+            entry.mtime,
+        )
+
+    def select(self, gen: int) -> tuple[list[str], list[str]]:
+        """Paths of a generation that replace an existing file, and paths dar
+        must leave alone."""
+        replace: list[str] = []
+        leave: list[str] = []
+        for path, entry in self.entries[gen].items():
+            target = self.output_dir / path
+            exists = os.path.lexists(target)
+            if self._is_outdated(gen, path):
+                leave.append(path)
+            elif entry.removed or entry.is_folder:
+                continue
+            elif entry.has_data:
+                if exists and (target.is_symlink() or not target.is_dir()):
+                    replace.append(path)
+            elif not exists:
+                # dar fails to change the permissions of a missing file.
+                leave.append(path)
+        return replace, leave
+
+    def missing(
+        self, skipped: list[str], bare_folders: list[str], corrupted: set[str], all_read: bool
+    ) -> tuple[list[str], list[str]]:
+        """Files and folders for missing-files.txt after this run.
+
+        The attributes of existing folders are only certain after a run
+        that read every disc (`all_read`), so listed folders stay listed.
+        """
+        unread = set(skipped)
+        files = [
+            path
+            for path, (_, entry) in self.final.items()
+            if not entry.removed
+            and path not in corrupted
+            and (path in unread or not _is_complete(self.output_dir / path, entry))
+        ]
+        # A folder that is absent because of the files in it is not listed.
+        parents = {str(parent) for path in files for parent in Path(path).parents}
+        files = [path for path in files if path not in parents]
+        folders = list(bare_folders)
+        if not all_read:
+            folders += [
+                path
+                for path in self.report["folder"]
+                if path not in folders and (path in self.final or not self.fully_known)
+            ]
+        if not self.fully_known:
+            unknown = dict.fromkeys([*skipped, *self.report["file"]])
+            files += [path for path in unknown if path not in self.final]
+        return files, folders
+
+
+def _list_generation(plan: _GenPlan, staging: Path) -> tuple[dict[str, dar.CatalogEntry], bool]:
+    """Entries of a generation, and whether these are all. Without a readable
+    catalog only those before the first missing slice are known."""
+    archive = staging / plan.basename
+    for base in (plan.catalog_base, archive):
+        if base is not None:
+            entries, complete = dar.list_entries(base)
+            if complete:
+                return entries, True
+    if 1 not in plan.slice_numbers:
+        return {}, False
+    return dar.list_entries(archive, sequential=True)
+
+
+def _compare_with_earlier(
+    output_dir: Path,
+    marker: "_Marker",
+    plans: dict[int, _GenPlan],
+    catalogs: dict[int, Path],
+    staging: Path,
+) -> _Earlier:
+    """Read the catalogs for a run into the output of earlier ones.
+
+    The catalog of the newest generation restored so far tells which files
+    of an older one are outdated. Without it the run stops before anything
+    is changed.
+    """
+    newest = marker.generation
+    entries: dict[int, dict[str, dar.CatalogEntry]] = {}
+    known = 0
+    for gen in sorted({*plans, *catalogs}):
+        if gen in plans:
+            entries[gen], complete = _list_generation(plans[gen], staging)
+        elif newest is None or gen <= max(newest, *plans):
+            entries[gen], complete = dar.list_entries(catalogs[gen])
+        else:
+            continue
+        if complete:
+            known = gen
+    if newest is not None and min(plans) < newest and known < newest:
+        log.error(
+            f"Output dir holds Gen {newest} of chain '{marker.chain}'. Without its catalog, "
+            f"older files would overwrite newer ones."
+        )
+        log.info(
+            f"Insert disc 1 of Gen {newest} as well, or pass its catalog "
+            f"({marker.chain}-gen{newest}-catalog.0001.dar) via --catalog."
+        )
+        log.info(f"Slices remain in: {staging}")
+        sys.exit(1)
+    final: dict[str, tuple[int, dar.CatalogEntry]] = {}
+    for gen, listed in entries.items():
+        if gen >= known:
+            final |= {path: (gen, entry) for path, entry in listed.items()}
+    report = _read_missing_report(output_dir)
+    return _Earlier(output_dir, entries, final, known == max(entries), report)
+
+
+@contextlib.contextmanager
+def _writable_folders(earlier: _Earlier):
+    """Keep existing folders writable while dar fills them. Afterwards they
+    get their permissions and times back, unless dar set the final ones."""
+    before: list[tuple[Path, dar.CatalogEntry, os.stat_result]] = []
+    try:
+        for path, (_, entry) in earlier.final.items():
+            folder = earlier.output_dir / path
+            if entry.is_folder and folder.is_dir() and not folder.is_symlink():
+                old = folder.stat()
+                before.append((folder, entry, old))
+                if old.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+                    folder.chmod(stat.S_IMODE(old.st_mode) | stat.S_IRWXU)
+        yield
+    finally:
+        for folder, entry, old in reversed(before):
+            if not folder.is_dir():
+                continue
+            now = folder.stat()
+            if (stat.filemode(now.st_mode), time.ctime(now.st_mtime_ns // 10**9)) != (
+                entry.mode,
+                entry.mtime,
+            ):
+                folder.chmod(stat.S_IMODE(old.st_mode))
+                os.utime(folder, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+
+def _remove_tree(folder: Path) -> None:
+    """Delete a folder tree, including read-only folders."""
+    for parent, _, _ in os.walk(folder):
+        os.chmod(parent, stat.S_IRWXU)
+    if folder.exists():
+        shutil.rmtree(folder)
+
+
+def _replace_files(
+    plan: _GenPlan, staging: Path, earlier: _Earlier, paths: list[str], only: Path
+) -> tuple[dar.ExtractResult, bool, set[str]]:
+    """Restore files that exist into a folder on the same filesystem and move
+    each into place as soon as it is complete. That needs no more extra
+    space than about the largest file. Also returns the replaced paths."""
+    entries = earlier.entries[plan.generation]
+    folder = earlier.output_dir.resolve() / _REPLACE_DIR
+    by_name = {str(folder / path): path for path in paths}
+    replaced: set[str] = set()
+    announced: list[str] = []
+
+    def move(path: str):
+        source = folder / path
+        if _is_complete(source, entries[path]):
+            source.parent.chmod(stat.S_IRWXU)
+            source.replace(earlier.output_dir / path)
+            replaced.add(path)
+
+    def move_previous(name: str):
+        path = by_name.get(announced.pop()) if announced else None
+        announced.append(name)
+        # Hard links need the file they refer to until the end.
+        if path is not None and not entries[path].hard_link:
+            move(path)
+
+    _remove_tree(folder)
+    folder.mkdir(parents=True)
+    try:
+        res, sequential = _extract_generation(
+            plan, staging, folder, only=only, on_restoring=move_previous
+        )
+        for path in paths:
+            if path not in replaced:
+                move(path)
+    finally:
+        _remove_tree(folder)
+        with contextlib.suppress(OSError):
+            folder.parent.rmdir()
+    log.info(
+        f"Gen {plan.generation}: {len(replaced)} existing file(s) replaced, "
+        f"{len(paths) - len(replaced)} left as they are"
+    )
+    return res, sequential, replaced
+
+
+def _extract_into_earlier(
+    plan: _GenPlan, staging: Path, earlier: _Earlier
+) -> tuple[dar.ExtractResult, bool]:
+    """Run dar for one generation on top of what earlier runs restored.
+
+    dar deletes an existing file before it looks for the slice with the new
+    content, so files that exist take the detour of _replace_files().
+    Everything else goes straight into the output.
+    """
+    output_dir, entries = earlier.output_dir, earlier.entries[plan.generation]
+    replace, leave = earlier.select(plan.generation)
+    incomplete: list[str] = []
+    with tempfile.TemporaryDirectory() as lists, _writable_folders(earlier):
+        listed = Path(lists) / "paths"
+        if replace:
+            listed.write_text("\n".join(replace) + "\n", errors="surrogateescape")
+            res, sequential, replaced = _replace_files(plan, staging, earlier, replace, listed)
+            if _could_not_open(res, sequential) or (res.returncode and not res.missing_slice):
+                return res, sequential
+            plan = dataclasses.replace(plan, sequential=sequential)
+            incomplete = [
+                str(output_dir / path)
+                for path in replace
+                if path not in replaced and not _is_complete(output_dir / path, entries[path])
+            ]
+        skip = [*replace, *leave]
+        listed.write_text("\n".join(skip) + "\n", errors="surrogateescape")
+        res, sequential = _extract_generation(
+            plan, staging, output_dir, skip=listed if skip else None
+        )
+    res.skipped += incomplete
+    return res, sequential
 
 
 def _output_relative(raw: str, output_dir: Path) -> str:
@@ -604,7 +892,9 @@ def _files_below(folders: list[str], catalog_base: Path | None, output_dir: Path
     return reported
 
 
-def _cleanup_skipped(skipped: list[str], output_dir: Path) -> list[str]:
+def _cleanup_skipped(
+    skipped: list[str], output_dir: Path, entries: dict[str, dar.CatalogEntry] | None = None
+) -> list[str]:
     """Remove the 0-byte placeholders dar leaves for files whose slice
     was absent, and return their paths relative to the output dir.
 
@@ -612,7 +902,7 @@ def _cleanup_skipped(skipped: list[str], output_dir: Path) -> list[str]:
     partial restore otherwise looks complete while consisting of empty
     files — dangerous if the result is backed up again. Anything that
     is not empty is kept (it holds data from an earlier generation) and
-    still reported.
+    still reported. So are files the catalog `entries` describe as empty.
     """
     reported: list[str] = []
     out_resolved = output_dir.resolve()
@@ -625,6 +915,8 @@ def _cleanup_skipped(skipped: list[str], output_dir: Path) -> list[str]:
             reported.append(raw)
             continue
         reported.append(rel)
+        if entries and rel in entries and _is_complete(path, entries[rel]):
+            continue
         with contextlib.suppress(OSError):
             if path.is_file() and path.stat().st_size == 0:
                 _unlink_keeping_folder(path)
@@ -643,6 +935,9 @@ def _unlink_keeping_folder(path: Path) -> None:
         folder.chmod(stat.S_IMODE(before.st_mode))
         os.utime(folder, ns=(before.st_atime_ns, before.st_mtime_ns))
 
+
+# Under the output dir, because a move has to stay on one filesystem.
+_REPLACE_DIR = ".bd-archive-work/replace"
 
 _CORRUPTED_REPORT_HEADER = "# bd-archive: corrupted-files manifest"
 _MISSING_REPORT_HEADER = "# bd-archive: missing-files manifest"
@@ -696,26 +991,81 @@ def _remove_reports(output_dir: Path, name: str, header: str) -> None:
             path.unlink()
 
 
-def _check_output_dir(output_dir: Path, work_dir: Path) -> str | None:
+_FOLDERS_NOTE = [
+    "# These folders exist in the output with their permissions and",
+    "# times. Their extended attributes, ACLs and chattr flags are on",
+    "# a slice that was not supplied.",
+]
+_REPORT_SECTION_RE = re.compile(r"## (\d+) (generation|file|folder)\(s\) ")
+
+
+def _read_missing_report(output_dir: Path) -> dict[str, list[str]]:
+    """The lists of the report an earlier run left, by kind of section."""
+    report: dict[str, list[str]] = {"generation": [], "file": [], "folder": []}
+    for path in _report_candidates(output_dir, MISSING_FILES_NAME):
+        if not _is_own_report(path, _MISSING_REPORT_HEADER):
+            continue
+        lines = iter(path.read_text(errors="replace").split("\n"))
+        for line in lines:
+            if m := _REPORT_SECTION_RE.match(line):
+                note = _FOLDERS_NOTE if m[2] == "folder" else []
+                section = list(itertools.islice(lines, len(note) + int(m[1])))
+                report[m[2]] = section[len(note) :]
+        break
+    return report
+
+
+@dataclass(frozen=True)
+class _Marker:
+    """Content of the marker file: the chain, and the newest generation
+    restored so far (unknown in markers of older versions)."""
+
+    chain: str
+    generation: int | None = None
+
+    @classmethod
+    def read(cls, output_dir: Path) -> "_Marker | None":
+        path = output_dir / EXTRACT_MARKER_NAME
+        lines = path.read_text().split("\n") if path.exists() else []
+        if not lines or not lines[0].strip():
+            return None
+        m = re.fullmatch(r"generation (\d+)", lines[1].strip()) if len(lines) > 1 else None
+        return cls(lines[0].strip(), int(m[1]) if m else None)
+
+    def write(self, output_dir: Path):
+        text = f"{self.chain}\n"
+        if self.generation is not None:
+            text += f"generation {self.generation}\n"
+        (output_dir / EXTRACT_MARKER_NAME).write_text(text)
+
+
+def _restored_content(output_dir: Path, work_dir: Path) -> list[Path]:
+    """Entries of the output dir that this tool did not add for itself."""
+    own = (
+        CORRUPTED_FILES_NAME,
+        MISSING_FILES_NAME,
+        EXTRACT_MARKER_NAME,
+        Path(_REPLACE_DIR).parts[0],
+    )
+    return [
+        e for e in output_dir.iterdir() if e.name not in own and e.resolve() != work_dir.resolve()
+    ]
+
+
+def _check_output_dir(output_dir: Path, work_dir: Path) -> _Marker | None:
     """Refuse to extract into a directory holding foreign data.
 
     dar runs with -wa (always overwrite), so any colliding file in the
     output dir would be silently replaced. The only non-empty dir that
     is safe to write into is a previous extract of the same chain (the
     documented repair/resume path) — identified by the marker file this
-    tool drops on every run. Returns the marker's chain name, or None
-    when the dir is fresh; the chain match itself happens once the first
-    disc reveals which chain this run restores.
+    tool drops on every run. Returns the marker, or None when the dir is
+    fresh; the chain match itself happens once the first disc reveals
+    which chain this run restores.
     """
-    marker = output_dir / EXTRACT_MARKER_NAME
-    if marker.exists():
-        return marker.read_text().strip() or None
-    foreign = [
-        e
-        for e in output_dir.iterdir()
-        if e.name not in (CORRUPTED_FILES_NAME, MISSING_FILES_NAME)
-        and e.resolve() != work_dir.resolve()
-    ]
+    if (output_dir / EXTRACT_MARKER_NAME).exists():
+        return _Marker.read(output_dir)
+    foreign = _restored_content(output_dir, work_dir)
     if foreign:
         log.error(f"Output dir {output_dir} already contains data (e.g. '{foreign[0].name}').")
         log.info("Extraction overwrites colliding files — refusing to restore into")
@@ -790,7 +1140,9 @@ def cmd_extract(args):
             check_deps("dar", "par2")
             # Guard before anything (incl. staging) is created in the output dir:
             # a refused run must not leave litter in a directory we don't own.
-            marker_chain = _check_output_dir(output_dir, work_dir)
+            marker = _check_output_dir(output_dir, work_dir)
+            marker_chain = marker.chain if marker else None
+            has_content = bool(_restored_content(output_dir, work_dir))
     except BaseException:
         source.close_current()
         raise
@@ -849,7 +1201,9 @@ def cmd_extract(args):
                     )
                     log.info("Choose an empty -o directory for this chain.")
                     sys.exit(1)
-                (output_dir / EXTRACT_MARKER_NAME).write_text(chain_name + "\n")
+                if marker is None:
+                    marker = _Marker(chain_name)
+                    marker.write(output_dir)
                 log.info(f"Chain: {chain_name}")
 
             matching = [a for a in archives if a.chain_name == chain_name]
@@ -947,7 +1301,12 @@ def cmd_extract(args):
     # renames recorded in a skipped generation are silently lost. Warn
     # and let the user decide — they may only have partial media left.
     missing_gens = sorted(set(range(1, sorted_gens[-1] + 1)) - set(sorted_gens))
-    if missing_gens:
+    if missing_gens and has_content:
+        log.warn(
+            f"Generation(s) {missing_gens} of this chain were not collected. "
+            f"Files saved only in those generations stay as they are."
+        )
+    elif missing_gens:
         log.warn(
             f"Generation(s) {missing_gens} of this chain were not collected. "
             f"Files saved only in those generations will be missing, and "
@@ -963,13 +1322,19 @@ def cmd_extract(args):
         gen: _plan_generation(gen, gen_basenames[gen], staging, external_catalogs)
         for gen in sorted_gens
     }
-    if not _confirm_partial_sets(plans, staging):
+    # A further run only adds to the output, so it does not ask.
+    earlier: _Earlier | None = None
+    assert marker is not None
+    if has_content:
+        earlier = _compare_with_earlier(output_dir, marker, plans, external_catalogs, staging)
+    if not _confirm_partial_sets(plans, staging, ask=not has_content):
         sys.exit(1)
 
     all_corrupted: list[str] = []
     all_skipped: list[str] = []
     all_bare_folders: list[str] = []
     stopped: list[str] = []
+    all_read = not missing_gens
     for gen in sorted_gens:
         plan = plans[gen]
         if plan.sequential:
@@ -979,13 +1344,29 @@ def cmd_extract(args):
         else:
             mode = "random access with the catalog at the end of the archive"
         log.info(f"Gen {gen}: dar -x {plan.basename} ({mode})")
-        res, sequential = _extract_generation(plan, staging, output_dir)
+        previous = marker
+        marker = _Marker(chain_name, max(gen, marker.generation or 0))
+        marker.write(output_dir)
+        if earlier is not None:
+            res, sequential = _extract_into_earlier(plan, staging, earlier)
+        else:
+            res, sequential = _extract_generation(plan, staging, output_dir)
+        entries = earlier.entries[gen] if earlier is not None else None
         all_corrupted.extend(res.corrupted)
-        all_skipped.extend(_cleanup_skipped(res.skipped, output_dir))
-        all_skipped.extend(_files_below(res.skipped_folders, plan.catalog_base, output_dir))
-        for folder in (_output_relative(f, output_dir) for f in res.bare_folders):
+        all_skipped.extend(_cleanup_skipped(res.skipped, output_dir, entries))
+        bare_folders = res.bare_folders
+        if earlier is None or not earlier.fully_known:
+            all_skipped.extend(_files_below(res.skipped_folders, plan.catalog_base, output_dir))
+        else:
+            # Files below may be there from an earlier run; the catalog tells.
+            bare_folders = [*bare_folders, *(f for f in res.skipped_folders if Path(f).is_dir())]
+        for folder in (_output_relative(f, output_dir) for f in bare_folders):
             if folder not in all_bare_folders:
                 all_bare_folders.append(folder)
+        all_read = all_read and sequential and res.missing_slice is None
+        if _could_not_open(res, sequential):
+            marker = previous
+            marker.write(output_dir)
         if res.missing_slice == dar.LAST_SLICE:
             # Random access could not even open the archive: the final
             # slice carries the slice layout, so it is never optional.
@@ -1015,18 +1396,30 @@ def cmd_extract(args):
             # up to that point is restored; the rest needs another disc.
             log.warn(
                 f"Gen {gen}: stopped at {res.missing_slice} — that slice was not "
-                f"supplied. Files stored beyond it are missing from the output."
+                f"supplied. Files stored beyond it were not restored."
             )
             stopped.append(f"Gen {gen}: sequential read stopped at {res.missing_slice}")
         elif res.returncode != 0:
             log.error(f"Gen {gen} dar extract failed (exit {res.returncode})")
             log.info(f"Slices remain in: {staging}")
-            log.info(
-                f"Manual retry: dar -x {staging / plan.basename} -R {output_dir} "
-                f"{'--sequential-read ' if sequential else ''}-wa"
-            )
+            if earlier is None:
+                log.info(
+                    f"Manual retry: dar -x {staging / plan.basename} -R {output_dir} "
+                    f"{'--sequential-read ' if sequential else ''}-wa"
+                )
             sys.exit(1)
 
+    if earlier is not None:
+        corrupted = {_output_relative(f, output_dir) for f in all_corrupted}
+        all_read = all_read and set(earlier.entries) == set(plans)
+        all_skipped, all_bare_folders = earlier.missing(
+            all_skipped, all_bare_folders, corrupted, all_read
+        )
+        if not earlier.fully_known:
+            supplied = tuple(f"Gen {gen}:" for gen in sorted_gens)
+            stopped += [s for s in earlier.report["generation"] if not s.startswith(supplied)]
+        elif not all_skipped and not all_bare_folders:
+            stopped = []
     missing = bool(all_skipped or all_bare_folders or stopped)
     if not all_corrupted and not unrepairable_slices and not missing:
         log.ok("Extraction complete!")
@@ -1089,8 +1482,9 @@ def cmd_extract(args):
             "# Where dar created empty placeholders, bd-archive removed them",
             "# again — those files are absent from the output, not empty.",
             "# A listed file that DOES exist in the output was cut off mid-way",
-            "# (its data ran into a slice that was not supplied): treat it as",
-            "# unusable until it has been restored again.",
+            "# (its data ran into a slice that was not supplied) or could not be",
+            "# confirmed as complete: treat it as unusable until it has been",
+            "# restored again.",
             "# Re-run `bd-archive extract` into this same output dir with the",
             "# missing disc(s) to fill them in.",
             "",
@@ -1110,9 +1504,7 @@ def cmd_extract(args):
             lines.append("")
         if all_bare_folders:
             lines.append(f"## {len(all_bare_folders)} folder(s) without their attributes:")
-            lines.append("# These folders exist in the output with their permissions and")
-            lines.append("# times. Their extended attributes, ACLs and chattr flags are on")
-            lines.append("# a slice that was not supplied.")
+            lines += _FOLDERS_NOTE
             lines += all_bare_folders
         missing_path = _write_report(output_dir, MISSING_FILES_NAME, _MISSING_REPORT_HEADER, lines)
     else:
