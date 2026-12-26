@@ -10,6 +10,7 @@ from bd_archive.tools import growisofs, mkisofs, udev, udisks
 from bd_archive.tools import mount as mount_tool
 from bd_archive.tools.burn_timeout import DEFAULT_WRITE_TIMEOUT
 from bd_archive.tools.growisofs import DEFAULT_RING_BUFFER
+from bd_archive.tools.lsof import find_mount_users
 from bd_archive.ui.logger import log
 
 # Close-tray attempt schedule (cumulative seconds from start of wait):
@@ -196,19 +197,35 @@ def wait_for_burned_disc(
 @dataclass(frozen=True)
 class UnmountError:
     mountpoint: str
+    detail: str
 
 
 def log_mount_error(message: str, error: str | UnmountError):
-    if isinstance(error, UnmountError):
-        log.error(
-            f"Could not mount disc: it is already mounted at {error.mountpoint} "
-            "and could not be unmounted"
-        )
-        log.info("Close the programs that use it, or take the disc out and insert it again.")
+    if not isinstance(error, UnmountError):
+        log.error(message)
+        if error:
+            log.error(f"  {error}")
         return
-    log.error(message)
-    if error:
-        log.error(f"  {error}")
+
+    log.error(
+        f"Could not mount disc: it is already mounted at {error.mountpoint} "
+        "and could not be unmounted"
+    )
+    match udisks.error_name(error.detail):
+        case "DeviceBusy":
+            programs = find_mount_users(error.mountpoint)
+            if programs:
+                log.info(f"It is still in use by: {', '.join(programs)}")
+                log.info("Close these programs, or take the disc out and insert it again.")
+            else:
+                log.info("It is still in use by a program.")
+                log.info("Close it, or take the disc out and insert it again.")
+        case "NotAuthorized" | "NotAuthorizedCanObtain" | "NotAuthorizedDismissed":
+            log.info(
+                "You do not have permission to unmount it. Take the disc out and insert it again."
+            )
+        case _:
+            log.info(f"Unmounting failed: {error.detail}")
 
 
 class DiscIO:
@@ -238,12 +255,9 @@ class DiscIO:
             device = str(Path(device).resolve())
             existing = mount_tool.mountpoint(device)
             if existing is not None:
-                try:
-                    released = udisks.is_available() and udisks.unmount(device)
-                except OSError:
-                    released = False
-                if not released:
-                    return None, UnmountError(existing)
+                detail = udisks.unmount(device)
+                if detail is not None:
+                    return None, UnmountError(existing, detail)
                 log.info(f"Disc is already mounted at {existing}, unmounting it")
 
         preferred_dir.mkdir(parents=True, exist_ok=True)
@@ -277,7 +291,7 @@ class DiscIO:
     def umount(self, mount_path: Path):
         if mount_tool.umount(mount_path):
             return
-        if udisks.is_available() and udisks.unmount(self.device):
+        if udisks.is_available() and udisks.unmount(self.device) is None:
             return
         log.warn(f"Could not unmount {mount_path}")
 

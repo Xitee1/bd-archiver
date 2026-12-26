@@ -47,7 +47,8 @@ what is checked and how recovery works with discs, prepared folders or saved ISO
 
 If the desktop has already mounted a disc, `extract`, `verify` and the post-burn
 check use `udisksctl` to unmount it in the selected drive before mounting it
-again. Close any programs using the disc if the unmount fails.
+again. If that fails, the message identifies programs using the disc when
+possible, explains missing permissions or shows the original error.
 
 DAR archives can grow through
 [incremental generations](https://github.com/Xitee1/bd-archiver/wiki/Incrementals-and-packing),
