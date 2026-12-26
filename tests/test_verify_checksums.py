@@ -51,7 +51,7 @@ class ChecksumVerificationTests(unittest.TestCase):
 
     def verify(self, expected):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(verify_disc(self.disc), expected)
+            self.assertEqual(verify_disc(self.disc).result, expected)
 
     def raw(self):
         for name in (".hidden", "Grüße [2024]", "back\\slash", "empty", "data.par2"):
@@ -253,7 +253,7 @@ class ChecksumVerificationTests(unittest.TestCase):
         self.slice()
         messages = io.StringIO()
         with contextlib.redirect_stdout(messages):
-            self.assertEqual(verify_disc(self.disc, quiet=True), VerifyResult.OK)
+            self.assertEqual(verify_disc(self.disc, post_burn=True).result, VerifyResult.OK)
         self.assertEqual(messages.getvalue(), "")
 
     def test_post_burn_uses_sha512_without_hardware(self):
@@ -266,6 +266,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             skip_fit_check=True,
             no_verify=False,
             no_close_tray=False,
+            max_damage=10,
             speed=None,
             write_timeout=DEFAULT_WRITE_TIMEOUT,
             buffer=DEFAULT_RING_BUFFER,

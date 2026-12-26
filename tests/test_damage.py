@@ -16,16 +16,18 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bd_archive.archive.disc_reader import AREA_END, CLUSTER, DiscReader
-from bd_archive.archive.par2_check import check_par2
+from bd_archive.archive.par2_check import DamagedFile, Par2Report, check_par2
 from bd_archive.archive.raw import find_raw_disc
 from bd_archive.archive.verify import verify_disc
-from bd_archive.commands import burn, extract, extract_raw
+from bd_archive.cli import build_parser
+from bd_archive.commands import burn, extract, extract_raw, verify
 from bd_archive.tools import par2
 from bd_archive.tools.par2 import VerifyResult
 from bd_archive.ui.par2_progress import Par2RepairProgress
 
 BLOCK = 100_000
 KEEP = "Keep this disc? (k = keep, r = retry verification, q = cancel): "
+CHECK_PAR2 = "bd_archive.archive.verify.check_par2"
 
 
 @contextlib.contextmanager
@@ -53,10 +55,10 @@ def read_errors(bad: dict[Path, list[tuple[int, int]]]):
         yield failed
 
 
-def quiet(function, *args):
+def quiet(function, *args, **kwargs):
     output = io.StringIO()
     with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-        result = function(*args)
+        result = function(*args, **kwargs)
     return result, output.getvalue()
 
 
@@ -208,14 +210,26 @@ class DamagedDiscTests(TemporaryTests):
         )
 
     def test_exit_status_and_compact_report(self):
-        result, _ = quiet(verify_disc, self.disc)
-        self.assertEqual(result, VerifyResult.OK)
+        check, _ = quiet(verify_disc, self.disc)
+        self.assertEqual(check.result, VerifyResult.OK)
         with read_errors({self.big: [(210_000, 210_001)]}):
-            result, output = quiet(verify_disc, self.disc, "", True)
-        self.assertEqual(result, VerifyResult.REPAIRABLE)
+            check, output = quiet(verify_disc, self.disc, post_burn=True)
+        self.assertEqual(check.result, VerifyResult.REPAIRABLE)
         self.assertIn("[WARN]  Media/Films/big.bin - unreadable (Input/output error)\n", output)
         self.assertIn("[WARN]  1 damaged spot (64.0 KiB unreadable), repair possible\n", output)
         self.assertIn("[INFO]  Recovery blocks needed: 1 of 5 (20%)\n", output)
+
+    def test_limit_counts_damaged_recovery_blocks_with_and_without_data_damage(self):
+        for data_damage, limit in ((False, 20), (True, 40)):
+            errors = {self.volume: [(1000, 1001)]}
+            if data_damage:
+                errors[self.big] = [(0, 1)]
+            with self.subTest(data_damage=data_damage), read_errors(errors):
+                passed, output = quiet(verify_disc, self.disc, max_damage=limit)
+                failed, _ = quiet(verify_disc, self.disc, max_damage=limit - 1)
+            self.assertTrue(passed.accepted_damage)
+            self.assertIn(f"Verification passed with damage within the {limit}% limit", output)
+            self.assertEqual(failed.result, VerifyResult.REPAIRABLE)
 
     def test_wrong_data_without_a_read_error(self):
         with self.big.open("r+b") as file:
@@ -630,76 +644,153 @@ class LegacyLayoutTests(TemporaryTests):
                 )
 
 
+def damaged_set(needed, total):
+    return Par2Report(
+        needed=needed,
+        available=total,
+        recovery_blocks=total,
+        spots=1,
+        damaged={"file": DamagedFile(size=100 * BLOCK, damaged=needed, blocks=100)},
+    )
+
+
+class DamageLimitTests(TemporaryTests):
+    def check(self, reports, *options, drive=False, iso=False):
+        for number in range(len(reports)):
+            (self.root / f"set{number}.par2").touch()
+        target = self.root
+        if iso:
+            target = self.root / "disc.iso"
+            target.touch()
+        args = build_parser().parse_args(["verify", str(target), *options])
+        output = io.StringIO()
+        with (
+            patch(CHECK_PAR2, side_effect=reports),
+            patch.object(Path, "is_block_device", return_value=drive),
+            patch.object(verify, "DiscIO") as device,
+            patch.object(verify, "check_deps"),
+            patch.object(verify, "loop_mounted", return_value=contextlib.nullcontext(self.root)),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            device.return_value.mount.return_value = (self.root, "")
+            verify.cmd_verify(args)
+        return exit_code.exception.code, output.getvalue()
+
+    def test_drive_default_includes_exactly_ten_percent(self):
+        code, output = self.check([damaged_set(1, 10)], drive=True)
+        self.assertEqual(code, 0)
+        self.assertIn("[WARN]  1 damaged spot, repair possible\n", output)
+        self.assertIn("[INFO]  Recovery blocks needed: 1 of 10 (10%)\n", output)
+        self.assertTrue(
+            output.endswith("[  OK]  Verification passed with damage within the 10% limit\n")
+        )
+
+    def test_each_set_must_pass_without_rounding_or_pooling_blocks(self):
+        above = damaged_set(10, 99)
+        below = damaged_set(1, 100)
+        for reports in ([above, below], [below, above]):
+            code, output = self.check(reports, "--max-damage", "10")
+            self.assertEqual(code, 1)
+            self.assertTrue(output.endswith("[WARN]  Verification found repairable damage\n"))
+
+    def test_folders_and_isos_require_intact_data_unless_overridden(self):
+        for iso in (False, True):
+            with self.subTest(iso=iso):
+                self.assertEqual(self.check([damaged_set(1, 20)], iso=iso)[0], 1)
+                self.assertEqual(
+                    self.check([damaged_set(1, 20)], "--max-damage", "5", iso=iso)[0], 0
+                )
+
+    def test_zero_rejects_even_a_spot_that_costs_no_blocks(self):
+        spot = Par2Report(available=10, recovery_blocks=10, spots=1)
+        self.assertEqual(self.check([spot], "--max-damage", "0", drive=True)[0], 1)
+        self.assertEqual(self.check([spot], drive=True)[0], 0)
+
+    def test_full_limit_still_requires_repairable_damage(self):
+        self.assertEqual(self.check([damaged_set(10, 10)], "--max-damage", "100")[0], 0)
+        self.assertEqual(self.check([damaged_set(11, 10)], "--max-damage", "100")[0], 2)
+
+    def test_invalid_limits(self):
+        parser = build_parser()
+        for command in (["burn", "-i", "out"], ["verify"]):
+            for value in ("-1", "101", "1.5", "10%", "none"):
+                with (
+                    self.subTest(command=command, value=value),
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as error,
+                ):
+                    parser.parse_args([*command, "--max-damage", value])
+                self.assertEqual(error.exception.code, 2)
+
+
 class KeepDamagedDiscTests(TemporaryTests):
-    def burn(self, results, answers):
-        """Burn one mocked disc; return whether it is intact, the prompts and the drive."""
-        iso = self.root / "disc.iso"
-        iso.write_bytes(b"fake ISO")
+    def burn(self, reports, answers, *options, discs=1):
+        """Verify sample contents after each simulated burn or retry."""
+        for number in range(1, discs + 1):
+            (self.root / f"disc_{number:04d}.iso").write_bytes(b"fake ISO")
+        (self.root / "recovery.par2").touch()
         drive = Mock(device="/dev/mock")
         drive.mount_with_retry.return_value = (self.root, None)
-        args = argparse.Namespace(
-            skip_fit_check=True,
-            no_verify=False,
-            no_close_tray=False,
-            speed=None,
-            write_timeout=180,
-            buffer=1,
-            label=None,
-        )
+        args = build_parser().parse_args(["burn", "-i", str(self.root), *options])
+        output = io.StringIO()
         with (
+            patch.object(burn, "check_deps"),
+            patch.object(burn, "resolve_device", return_value=drive.device),
+            patch.object(burn, "DiscIO", return_value=drive),
+            patch.object(burn, "prepare_disc_capacity", return_value=32768),
+            patch.object(burn.udev, "is_available", return_value=True),
             patch.object(burn, "prompt_disc"),
             patch.object(burn.time, "sleep"),
             patch.object(burn, "styled_input", side_effect=answers) as prompt,
-            patch.object(burn, "iso_volume_label", return_value="disc"),
+            patch.object(burn, "iso_volume_label", side_effect=lambda path: path.stem),
             patch.object(burn, "_other_drives", return_value=[]),
-            patch.object(burn, "wait_for_burned_disc", return_value="/dev/mock"),
-            patch.object(burn, "verify_disc", side_effect=results) as verify,
+            patch.object(burn, "wait_for_burned_disc", return_value=drive.device),
+            patch(CHECK_PAR2, side_effect=reports) as check,
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
         ):
             try:
-                intact, _ = quiet(burn._burn_one_disc, args, self.root, iso, "A", 1, 1, drive, 8)
+                burn.cmd_burn(args)
+                code = 0
             except SystemExit as exc:
-                intact = exc.code
-        self.assertEqual(verify.call_count, len(results))
-        return intact, [call.args[0] for call in prompt.call_args_list], drive
+                code = exc.code
+        self.assertEqual(check.call_count, len(reports))
+        return code, [call.args[0] for call in prompt.call_args_list], drive, output.getvalue()
 
     def test_keep_needs_an_explicit_answer(self):
-        intact, prompts, drive = self.burn([VerifyResult.REPAIRABLE], ["", "y", " K "])
-        self.assertIs(intact, False)
+        code, prompts, drive, output = self.burn(
+            [damaged_set(1, 10)], ["", "y", " K "], "--max-damage", "0"
+        )
+        self.assertEqual(code, 0)
         self.assertEqual(prompts, [KEEP] * 3)
         drive.eject.assert_called_once()
+        self.assertIn("Kept with repairable damage: disc 1 (disc_0001)", output)
 
     def test_retry_and_cancel(self):
-        intact, prompts, _ = self.burn([VerifyResult.REPAIRABLE, VerifyResult.OK], ["r"])
-        self.assertIs(intact, True)
+        code, prompts, _, output = self.burn([damaged_set(10, 99), Par2Report()], ["r"])
+        self.assertEqual(code, 0)
         self.assertEqual(prompts, [KEEP])
-        exit_code, _, drive = self.burn([VerifyResult.REPAIRABLE], ["q"])
+        self.assertNotIn("Kept with repairable damage", output)
+        exit_code, _, drive, _ = self.burn([damaged_set(10, 99)], ["q"])
         self.assertEqual(exit_code, 1)
         drive.eject.assert_not_called()
 
     def test_unrepairable_disc_cannot_be_kept(self):
-        exit_code, prompts, _ = self.burn([VerifyResult.BROKEN] * 2, ["k", "q"])
+        exit_code, prompts, _, _ = self.burn(
+            [damaged_set(11, 10)] * 2, ["k", "q"], "--max-damage", "100"
+        )
         self.assertEqual(exit_code, 1)
         self.assertNotIn(KEEP, prompts)
 
-    def test_summary_names_kept_discs(self):
-        project = self.root / "discs"
-        project.mkdir()
-        for number in (1, 2):
-            (project / f"disc_{number:04d}.iso").write_bytes(b"fake")
-        args = argparse.Namespace(
-            input=str(project),
-            label=None,
-            start=1,
-            no_verify=False,
-            no_close_tray=False,
-            device="/dev/mock",
-            accept_folder_changes=False,
+    def test_default_keeps_disc_without_asking_continues_and_names_it_in_summary(self):
+        code, prompts, drive, output = self.burn([damaged_set(1, 10), Par2Report()], [], discs=2)
+        self.assertEqual(code, 0)
+        self.assertEqual(prompts, [])
+        self.assertEqual(drive.burn.call_count, 2)
+        self.assertIn("[WARN]  1 damaged spot, repair possible\n", output)
+        self.assertIn("[  OK]  Disc kept with damage within the 10% limit\n", output)
+        self.assertTrue(
+            output.endswith("[WARN]  Kept with repairable damage: disc 1 (disc_0001)\n")
         )
-        with (
-            patch.object(burn, "check_deps"),
-            patch.object(burn, "resolve_device", return_value="/dev/mock"),
-            patch.object(burn, "iso_volume_label", side_effect=["A", "B"]),
-            patch.object(burn, "_burn_one_disc", side_effect=[True, False]),
-        ):
-            _, output = quiet(burn.cmd_burn, args)
-        self.assertIn("[WARN]  Kept with repairable damage: disc 2 (B)\n", output)

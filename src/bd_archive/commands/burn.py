@@ -299,26 +299,25 @@ def _burn_one_disc(
         log.info("Post-burn verification...")
         while True:
             mount_dir = Path(tempfile.mkdtemp(prefix="bd-verify-"))
-            result = None
+            check = None
             try:
                 mounted, mount_err = verify_dio.mount_with_retry(mount_dir)
                 if mounted is None:
                     log_mount_error("Could not mount disc for verification", mount_err)
                 else:
                     try:
-                        result = verify_disc(mounted, f"Disc {i} (post-burn)", quiet=True)
-                        if result == VerifyResult.BROKEN:
+                        check = verify_disc(mounted, post_burn=True, max_damage=args.max_damage)
+                        if check.result == VerifyResult.BROKEN:
                             log.error("Post-burn verification failed!")
                     finally:
                         verify_dio.umount(mounted)
             finally:
                 with contextlib.suppress(OSError):
                     mount_dir.rmdir()
-            if result == VerifyResult.OK:
+            if check and check.result == VerifyResult.OK:
+                intact = not check.accepted_damage
                 break
-            if result == VerifyResult.REPAIRABLE:
-                # The damage already uses part of the disc's recovery data, so
-                # keeping it is the user's decision and never the default.
+            if check and check.result == VerifyResult.REPAIRABLE:
                 resp = ""
                 while resp not in ("k", "r", "q"):
                     resp = styled_input(
