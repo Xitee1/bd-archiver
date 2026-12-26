@@ -195,6 +195,7 @@ bd-archive extract  -o <output> [-D /dev/srN | -i <iso|dir>...] [-w <workdir>] [
 External binaries required at runtime, enforced per-subcommand via `check_deps()`:
 - `create -m dar`: `dar`, `par2`, `mkisofs`, `dvd+rw-mediainfo`, plus `udisksctl` when `--pack-with` is used (loop-mounts the leftover ISO)
 - `create -m raw`: `par2`, `mkisofs`, plus `dvd+rw-mediainfo` only without `-b` and `exiftool` only with `--order-by content-date`; no dar dependency
+- `create` and `burn`: `dvd+rw-format` only after the user agrees to format a blank BD-RE
 - `burn`: `growisofs`, `dvd+rw-mediainfo`
 - `verify`: none, PAR2 and SHA-512 checks run in Python. ISO files require `udisksctl` (loop-mount).
 - `extract`: `dar`, `par2` for DAR; `par2` only to repair damage for raw; plus `udisksctl` when `-i/--iso` is used (loop-mounts each image)
@@ -293,6 +294,14 @@ The build-then-burn separation makes mid-burn sizing failures **constructively i
 ### Slice sizing (`archive/sizing.py`)
 
 Raw capacity from `tools.mediainfo.detect_disc_capacity` is `Free Blocks` for write-once media (BD-R, DVD-R — the per-burn writable remainder) and falls back to `Track Size` when `Free Blocks` is 0 (rewritable formatted media — DVD+RW, BD-RE, where `Free Blocks` doesn't apply). This assumes the burn step keeps BD-R unformatted via growisofs's `-use-the-force-luke=spare=none` (see `tools/growisofs.py`): without the implicit format step, no Outer Spare Area is reserved, so the nominal `Free Blocks` figure (~25.03 GB on a 25 GB SL BD-R, 12219392 blocks × 2048) is fully writable. If `spare=none` is ever removed, the drive will format with a default OSA (~256 MiB on SL BD-R) and `Free Blocks` will over-report; in that case capacity must instead come from the MMC-6 32h format-type descriptor in `READ FORMAT CAPACITIES`. The two changes are coupled — see commit 43fce62 for the descriptor-walk variant.
+
+`archive.disc.prepare_disc_capacity` handles both `create` modes without `-b` and
+every `burn`, including `--skip-fit-check`. It asks before formatting a blank,
+unformatted BD-RE, even with `create -y`. Enter confirms and `n` cancels the command.
+After confirmation it rechecks the selected drive for `Mounted Media: 43h, BD-RE`,
+`Disc status: blank` and `unformatted:` before running `dvd+rw-format` with live
+progress. It reads capacity again and stops on failure or missing capacity.
+`tools.mediainfo.detect_disc_capacity` remains read-only.
 
 `cmd_create` then subtracts `DISC_END_MARGIN = 1 MiB` from this raw capacity to derive `sizing_target` (absorbs ISO9660+UDF metadata growth that exceeds the slice estimate). `compute_slice_bytes(sizing_target, catalog_est, redundancy)` further subtracts `catalog_est + PAR2_AND_MISC_OVERHEAD` per disc (catalog scales with file count via `archive.source_scan.scan_source`; `PAR2_AND_MISC_OVERHEAD = 4 MiB` covers par2 index/packet/block-rounding overhead), divides by `(100 + redundancy)/100`, and floors to a MiB boundary. The post-build ISO size check against the full `raw_capacity` is the hard final gate.
 

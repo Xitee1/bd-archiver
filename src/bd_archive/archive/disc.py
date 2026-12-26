@@ -1,15 +1,18 @@
 import contextlib
+import sys
 import tempfile
 import time
 from pathlib import Path
 
 from bd_archive.constants import POST_BURN_MOUNT_TIMEOUT
+from bd_archive.shell.deps import check_deps
 from bd_archive.tools import eject as eject_tool
-from bd_archive.tools import growisofs, mkisofs, udev, udisks
+from bd_archive.tools import growisofs, mediainfo, mkisofs, udev, udisks
 from bd_archive.tools import mount as mount_tool
 from bd_archive.tools.burn_timeout import DEFAULT_WRITE_TIMEOUT
 from bd_archive.tools.growisofs import DEFAULT_RING_BUFFER
 from bd_archive.ui.logger import log
+from bd_archive.ui.prompts import prompt_yn
 
 # Close-tray attempt schedule (cumulative seconds from start of wait):
 # first attempt fires immediately, subsequent attempts space out 5/10/
@@ -18,6 +21,41 @@ from bd_archive.ui.logger import log
 # motors; after that we fall through to passive polling, leaving the
 # user to push a slim-drive disc back in by hand.
 _CLOSE_TRAY_SCHEDULE_S = (0, 5, 15, 30, 50)
+
+
+def _read_for_format(device: str) -> mediainfo.DiscInfo:
+    info = mediainfo.read_disc_info(device)
+    if info.returncode:
+        log.error(f"dvd+rw-mediainfo failed on {device} (exit {info.returncode})")
+        sys.exit(info.returncode)
+    return info
+
+
+def prepare_disc_capacity(device: str) -> int | None:
+    """Offer to format a blank BD-RE before sizing or burning a disc."""
+    info = mediainfo.read_disc_info(device)
+    if not info.unformatted_bd_re:
+        return info.capacity
+
+    if not prompt_yn("This BD-RE is unformatted. Format it now?", default_yes=True):
+        log.warn("Cancelled by user")
+        sys.exit(0)
+
+    check_deps("dvd+rw-format")
+    # The disc may have changed while the prompt was open.
+    if not _read_for_format(device).unformatted_bd_re:
+        raise ValueError(f"No blank, unformatted BD-RE in {device}. Formatting cancelled.")
+    status = mediainfo.format_bd_re(device)
+    if status:
+        log.error(f"dvd+rw-format failed on {device} (exit {status})")
+        sys.exit(status)
+
+    capacity = _read_for_format(device).capacity
+    if capacity is None:
+        raise ValueError(
+            f"No writable capacity on {device} after formatting (dvd+rw-format exit 0)"
+        )
+    return capacity
 
 
 def _close_tray_when_due(device: str, elapsed: float, attempts_done: int) -> int:

@@ -11,6 +11,7 @@ from bd_archive.archive.disc import (
     drives_with_label,
     find_sg_device,
     iso_volume_label,
+    prepare_disc_capacity,
     wait_for_burned_disc,
 )
 from bd_archive.archive.disc_folder import DiscFolder, load_disc_set
@@ -23,7 +24,6 @@ from bd_archive.shell.format import human_bytes
 from bd_archive.tools import udev
 from bd_archive.tools.growisofs import DeviceBusyError
 from bd_archive.tools.lsof import find_device_holders
-from bd_archive.tools.mediainfo import detect_disc_capacity
 from bd_archive.tools.optical import list_drives, resolve_device
 from bd_archive.tools.par2 import VerifyResult
 from bd_archive.ui.logger import log
@@ -181,6 +181,9 @@ def _burn_one_disc(
     iso_size = folder.measure() if folder is not None else iso.stat().st_size
     write_bytes = disc_write_bytes(iso_size)
 
+    # A new BD-RE needs formatting even when the size checks are disabled.
+    actual = prepare_disc_capacity(dio.device)
+
     # growisofs pads both input paths to full 32-KiB write blocks.
     # Include that padding in the hard fit gate. detect_disc_capacity returns the
     # writable extent. The too-small check is per disc; the oversize
@@ -188,7 +191,6 @@ def _burn_one_disc(
     # filled disc is normal — only a wrong media class is not).
     # Single-image sets permit unused space, retaining the hard lower bound.
     if not args.skip_fit_check:
-        actual = detect_disc_capacity(dio.device)
         if actual is None:
             if folder is not None:
                 raise ValueError(

@@ -15,7 +15,7 @@ from bd_archive.archive.dar_archive import (
     find_disc_archives,
     parse_dar_filename,
 )
-from bd_archive.archive.disc import LoopMountError, loop_mounted
+from bd_archive.archive.disc import LoopMountError, loop_mounted, prepare_disc_capacity
 from bd_archive.archive.disc_folder import (
     disc_name,
     prepare_folder,
@@ -51,7 +51,6 @@ from bd_archive.shell.deps import check_deps
 from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.tools import mkisofs
 from bd_archive.tools.dar import list_catalog_paths
-from bd_archive.tools.mediainfo import detect_disc_capacity
 from bd_archive.tools.optical import resolve_device
 from bd_archive.tools.software import software_info
 from bd_archive.ui.logger import log
@@ -302,7 +301,7 @@ def cmd_create(args):
         log.info(f"Using manual capacity: {human_bytes(raw_capacity)}")
     else:
         device = resolve_device(args.device)
-        raw_capacity = detect_disc_capacity(device)
+        raw_capacity = prepare_disc_capacity(device)
         if raw_capacity is None:
             log.error(f"No disc detected at {device}.")
             log.info("Insert a blank disc, or specify capacity manually with -b/--bytes <int>.")

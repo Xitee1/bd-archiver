@@ -283,7 +283,7 @@ class RawValidationTests(unittest.TestCase):
             with (
                 self.subTest(count=count, capacity=capacity, planned=planned),
                 patch("bd_archive.commands.burn.prompt_disc"),
-                patch("bd_archive.commands.burn.detect_disc_capacity", return_value=capacity),
+                patch("bd_archive.commands.burn.prepare_disc_capacity", return_value=capacity),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 if succeeds:
