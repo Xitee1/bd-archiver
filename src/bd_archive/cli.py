@@ -39,6 +39,13 @@ def _argtype(parse):
     return convert
 
 
+def _output_dir(value: str) -> str:
+    """Reject an empty path, e.g. from an unset shell variable: it would mean the current folder."""
+    if not value.strip():
+        raise ValueError("expected a directory; use . for the current one")
+    return value
+
+
 class _ListHelpFormatter(argparse.HelpFormatter):
     """Keep explicit line breaks in help text; wrap each line with a hanging indent.
 
@@ -106,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "-o",
         "--output",
+        type=_argtype(_output_dir),
         required=True,
         help="Output directory; each run saves its discs in a new folder discs_<date>_<time>",
     )
@@ -364,7 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "verify",
         help="Check a disc, directory or ISO with PAR2 or SHA-512",
-        description="Check raw or DAR data without modifying it. "
+        description="Check raw or DAR data without modifying it, reading past unreadable areas. "
         "Uses SHA-512 checksums when PAR2 is absent. "
         "Exit codes: 0 = OK, 1 = repairable, 2 = broken.",
     ).add_argument(
@@ -378,16 +386,18 @@ def build_parser() -> argparse.ArgumentParser:
     # ── extract ─────────────────────────────────────────────────────────
     ex = sub.add_parser(
         "extract",
-        help="Restore DAR archives from discs, folders or ISOs",
-        description="Restore all collected generations of a DAR archive, with PAR2 repair. "
-        "Copy raw-disc files directly; no extraction is needed. "
-        "Unrepaired corruption returns exit code 1.",
+        help="Restore DAR archives or copy raw discs, with PAR2 repair",
+        description="Restore all collected generations of a DAR archive, or copy the original "
+        "files of raw discs. The disc type is detected automatically. Damaged data is repaired "
+        "with PAR2; damage that cannot be repaired returns exit code 1.",
     )
     ex.add_argument(
         "-o",
         "--output",
+        type=_argtype(_output_dir),
         required=True,
-        help="Restore directory: empty or a previous restore of this chain",
+        help="Restore directory. DAR: empty or a previous restore of this chain. "
+        "Raw: may hold other files, which are never overwritten",
     )
     ex_source = ex.add_mutually_exclusive_group()
     ex_source.add_argument(
@@ -411,7 +421,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-w",
         "--workdir",
         default=None,
-        help="Temporary slice storage (default: <output>/.bd-archive-work/). "
+        help="DAR only: temporary slice storage (default: <output>/.bd-archive-work/). "
         "Use a tmpfs path to keep slices in RAM.",
     )
 

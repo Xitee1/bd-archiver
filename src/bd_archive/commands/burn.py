@@ -97,10 +97,14 @@ def cmd_burn(args):
     if start > 1:
         log.info(f"Resuming from disc {start}")
 
+    kept_damaged = []
     for i in range(start, disc_count + 1):
         iso = discs[i - 1]
         try:
-            _burn_one_disc(args, project, iso, labels[i - 1], i, disc_count, dio, planned_bytes)
+            if not _burn_one_disc(
+                args, project, iso, labels[i - 1], i, disc_count, dio, planned_bytes
+            ):
+                kept_damaged.append(f"{i} ({labels[i - 1]})")
         except ValueError as exc:
             log.error(str(exc))
             log.info(f"Resume later with: {_resume_command(args, project, i)}")
@@ -120,6 +124,8 @@ def cmd_burn(args):
 
     log.step("All discs burned")
     log.info(f"Burned {disc_count} disc(s). The burned files remain in {project}.")
+    if kept_damaged:
+        log.warn(f"Kept with repairable damage: disc {', '.join(kept_damaged)}")
 
 
 def _resume_command(args, project: Path, disc: int) -> str:
@@ -155,7 +161,8 @@ def _burn_one_disc(
     disc_count: int,
     dio: DiscIO,
     planned_bytes: int,
-):
+) -> bool:
+    """Burn and verify one disc; False if it was kept with repairable damage."""
     log.step(f"Disc {i}/{disc_count}")
     folder = iso if isinstance(iso, DiscFolder) else None
     if folder is not None:
@@ -273,6 +280,7 @@ def _burn_one_disc(
     # before the eject motion finishes races the two motors and can
     # leave the drive in a confused state.
     verify_dio = dio
+    intact = True
     if not args.no_verify:
         time.sleep(10)
         found = wait_for_burned_disc(
@@ -288,7 +296,7 @@ def _burn_one_disc(
         log.info("Post-burn verification...")
         while True:
             mount_dir = Path(tempfile.mkdtemp(prefix="bd-verify-"))
-            verify_ok = False
+            result = None
             try:
                 mounted, mount_err = verify_dio.mount_with_retry(mount_dir)
                 if mounted is None:
@@ -298,31 +306,32 @@ def _burn_one_disc(
                 else:
                     try:
                         result = verify_disc(mounted, f"Disc {i} (post-burn)", quiet=True)
-                        # A fresh burn must be flawless: REPAIRABLE means
-                        # the disc already eats into its par2 margin on
-                        # day one — treat it like a failed burn rather
-                        # than shipping it to the shelf pre-damaged.
-                        if result == VerifyResult.OK:
-                            verify_ok = True
-                        elif result == VerifyResult.REPAIRABLE:
-                            log.error(
-                                "Post-burn verification found repairable damage — "
-                                "a just-burned disc should be flawless. Consider "
-                                "re-burning this image on fresh media."
-                            )
-                        else:
+                        if result == VerifyResult.BROKEN:
                             log.error("Post-burn verification failed!")
                     finally:
                         verify_dio.umount(mounted)
             finally:
                 with contextlib.suppress(OSError):
                     mount_dir.rmdir()
-            if verify_ok:
+            if result == VerifyResult.OK:
                 break
-            resp = styled_input(
-                "Re-insert the disc if needed, then press Enter "
-                "to retry verification (q = cancel): "
-            )
+            if result == VerifyResult.REPAIRABLE:
+                # The damage already uses part of the disc's recovery data, so
+                # keeping it is the user's decision and never the default.
+                resp = ""
+                while resp not in ("k", "r", "q"):
+                    resp = styled_input(
+                        "Keep this disc? (k = keep, r = retry verification, q = cancel): "
+                    )
+                    resp = resp.strip().lower()
+                if resp == "k":
+                    intact = False
+                    break
+            else:
+                resp = styled_input(
+                    "Re-insert the disc if needed, then press Enter "
+                    "to retry verification (q = cancel): "
+                )
             if resp.strip().lower() == "q":
                 log.warn("Cancelled by user")
                 log.info(f"Resume later with: {_resume_command(args, project, i)}")
@@ -330,3 +339,4 @@ def _burn_one_disc(
 
     verify_dio.eject()
     log.ok(f"Disc {i}/{disc_count} done")
+    return intact

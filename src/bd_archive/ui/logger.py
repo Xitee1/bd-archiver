@@ -51,6 +51,15 @@ class Logger:
         print(f"\n{cls._c('cyan')}{cls._c('bold')}── {msg} ──{cls._c('reset')}")
 
     @classmethod
+    def section_text(cls, msg: str) -> str:
+        """A heading with blank lines around it, for output that is grouped into sections."""
+        return f"\n\n{cls._c('cyan')}{cls._c('bold')}── {msg} ──{cls._c('reset')}\n\n"
+
+    @classmethod
+    def section(cls, msg: str):
+        print(cls.section_text(msg), end="")
+
+    @classmethod
     def banner(cls, msg: str):
         b, c, r = cls._c("bold"), cls._c("cyan"), cls._c("reset")
         print(f"\n{b}{c}╔{'═' * 62}╗{r}")

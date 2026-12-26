@@ -55,6 +55,19 @@ class DiscFolderTests(unittest.TestCase):
         self.assertFalse(build_parser().parse_args(args).iso)
         self.assertTrue(build_parser().parse_args([*args, "--iso"]).iso)
 
+    def test_blank_output_is_a_usage_error_like_a_missing_one(self):
+        for command in (["create", "-s", ".", "-n", "Test"], ["extract", "-i", "disc"]):
+            for output in ([], ["-o", ""], ["-o", "  "]):
+                with (
+                    self.subTest(command=command[0], output=output),
+                    contextlib.redirect_stderr(io.StringIO()) as errors,
+                    self.assertRaises(SystemExit) as exit_,
+                ):
+                    build_parser().parse_args([*command, *output])
+                self.assertEqual(exit_.exception.code, 2)
+                self.assertIn("-o/--output", errors.getvalue())
+            self.assertEqual(build_parser().parse_args([*command, "-o", "."]).output, ".")
+
     def test_runs_get_dated_project_folders_that_never_mix(self):
         output = self.root / "output"
         project = project_dir(output)
