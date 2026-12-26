@@ -1,5 +1,6 @@
 """Turn PAR2's per-file verify output into one live scan line plus problem reports."""
 
+import errno
 import os
 import re
 import shutil
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from bd_archive.shell.format import human_bytes
 from bd_archive.ui.logger import log
+from bd_archive.ui.progress import UPDATE_INTERVAL_S
 
 CLEAR_LINE = "\r\033[K"
 _FIELD_SEPARATOR = "  |  "
@@ -185,6 +187,45 @@ class Par2ScanProgress:
             return line
         # Print the report where the live line was, then redraw the live line below it.
         return CLEAR_LINE + line + self._live_line()
+
+
+class FileScanProgress(Par2ScanProgress):
+    """The same live line for files that bd-archive reads itself."""
+
+    def __init__(self, action: str, total: int):
+        super().__init__()
+        self.action = action
+        self.total = total
+        self.done = 0
+        self.start = self.last_update = time.monotonic()
+
+    def __enter__(self) -> "FileScanProgress":
+        return self
+
+    def __exit__(self, exc_type, *_) -> None:
+        if exc_type is None and self.total:
+            self._show()
+        print(self.finish(), end="", flush=True)
+
+    def reading(self, name: str) -> None:
+        print(self._opening(name), end="", flush=True)
+
+    def update(self, done: int) -> None:
+        """Set the number of bytes handled so far, including skipped ones."""
+        self.done = done
+        if time.monotonic() - self.last_update >= UPDATE_INTERVAL_S:
+            self._show()
+
+    def report(self, problem: str) -> None:
+        print(self._report(problem), end="", flush=True)
+
+    def report_unreadable(self, name: Path | str) -> None:
+        self.report(f"{name} - unreadable ({os.strerror(errno.EIO)})")
+
+    def _show(self) -> None:
+        self.last_update = time.monotonic()
+        pct = self.done * 100 / self.total
+        print(self._scan(f"{self.action}: {pct:.1f}%", pct), end="", flush=True)
 
 
 _PAR2_LABEL_RE = re.compile(r"\s*\[par2\] (.*)", re.DOTALL)

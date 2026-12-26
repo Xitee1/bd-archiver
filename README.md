@@ -36,7 +36,11 @@ while reading the source pauses; raise it with `burn --buffer SIZE` for slow or
 unreliable source storage such as a NAS with hard disks.
 
 SHA-512 checksums help detect damaged data, while optional PAR2 recovery can
-reconstruct missing or corrupted bytes within its recovery limits. The
+reconstruct missing or corrupted bytes within its recovery limits. Verification
+reads past unreadable places on a disc and shows how much of the recovery data a
+repair would need; if a freshly burned disc has repairable damage, you decide
+whether to keep it. `extract` copies raw discs as well as DAR archives and repairs
+damage automatically. The
 [verification](https://github.com/Xitee1/bd-archiver/wiki/Verification) and
 [restoration](https://github.com/Xitee1/bd-archiver/wiki/Restoring) guides explain
 what is checked and how recovery works with discs, prepared folders or saved ISO images.

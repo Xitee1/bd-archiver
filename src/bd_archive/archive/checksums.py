@@ -15,16 +15,10 @@ def _unescape_checksum_name(match: re.Match) -> str:
     return escapes[match[1]]
 
 
-def verify_manifest(
-    manifest: Path,
-    base_dir: Path,
-    *,
-    expected_files: set[Path] | None = None,
-) -> None:
-    """Verify GNU SHA-512 records, raising on missing, malformed or damaged data.
+def read_manifest(manifest: Path, base_dir: Path) -> dict[Path, str]:
+    """Read GNU SHA-512 records as target -> hex digest, raising ValueError if malformed.
 
     Paths are relative to base_dir (the disc root for raw manifests).
-    expected_files requires complete coverage when the payload is known.
     """
     records: dict[Path, str] = {}
     root = base_dir.resolve()
@@ -50,11 +44,26 @@ def verify_manifest(
                 raise ValueError(f"Checksum path escapes its base directory: {name!r}")
             if target in records:
                 raise ValueError(f"Duplicate checksum entry: {target}")
-            if not target.is_file():
-                raise ValueError(f"Checksum target missing or not a regular file: {target}")
             records[target] = digest.lower()
     if not records:
         raise ValueError(f"No SHA-512 records found: {manifest}")
+    return records
+
+
+def verify_manifest(
+    manifest: Path,
+    base_dir: Path,
+    *,
+    expected_files: set[Path] | None = None,
+) -> None:
+    """Verify GNU SHA-512 records, raising on missing, malformed or damaged data.
+
+    expected_files requires complete coverage when the payload is known.
+    """
+    records = read_manifest(manifest, base_dir)
+    for target in records:
+        if not target.is_file():
+            raise ValueError(f"Checksum target missing or not a regular file: {target}")
     if expected_files is not None and records.keys() != expected_files:
         raise ValueError(f"SHA-512 manifest does not cover the expected files: {manifest}")
     total = sum(path.stat().st_size for path in records)

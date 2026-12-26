@@ -13,7 +13,9 @@ from bd_archive.constants import (
     PAR2_RECOVERY_RE,
     RAW_METADATA_DIR,
     RAW_PAR2_INDEX,
+    RAW_README,
     RAW_ROOT_MARKER,
+    RAW_V3_MARKER,
 )
 from bd_archive.ui.progress import Progress
 
@@ -32,6 +34,54 @@ def is_raw_metadata_name(name: str) -> bool:
 def is_reserved_root_name(name: str) -> bool:
     """Root names a v3 payload must not use: its metadata and anything v2 detection reads."""
     return is_raw_metadata_name(name) or name.casefold() == RAW_METADATA_DIR
+
+
+@dataclass(frozen=True)
+class RawDisc:
+    """A finished raw disc; every layout records paths relative to the disc root."""
+
+    root: Path
+    version: int
+
+    @property
+    def metadata(self) -> Path:
+        return self.root if self.version == 2 else self.root / RAW_METADATA_DIR
+
+    @property
+    def checksums(self) -> Path:
+        return self.metadata / RAW_CHECKSUMS
+
+    @property
+    def index(self) -> Path | None:
+        index = self.metadata / RAW_PAR2_INDEX
+        return index if index.is_file() else None
+
+    def payload(self) -> list[Path]:
+        """All archived files and folders, without checksums, recovery data and our README."""
+        return [path for path in sorted(self.root.rglob("*")) if not self._is_metadata(path)]
+
+    def _is_metadata(self, path: Path) -> bool:
+        if self.version == 2:
+            return path.parent == self.root and path.is_file() and is_raw_metadata_name(path.name)
+        return path.is_relative_to(self.metadata) or (
+            self.version == 3 and path == self.root / RAW_README
+        )
+
+
+def find_raw_disc(root: Path) -> RawDisc | None:
+    """Recognize every raw layout; None for other discs and discs without verification files.
+
+    v3 is recognized first by its marker: its root README is metadata, not payload.
+    v1 and v2 are recognized from their verification files; v2 root metadata takes
+    precedence over metadata-like names in the payload.
+    """
+    if (root / RAW_METADATA_DIR / RAW_V3_MARKER).is_file():
+        disc = RawDisc(root, 3)
+    elif any((root / name).is_file() for name in (RAW_PAR2_INDEX, RAW_CHECKSUMS)):
+        return RawDisc(root, 2)
+    else:
+        disc = RawDisc(root, 1)
+    return disc if disc.index or disc.checksums.is_file() else None
 
 
 def write_raw_checksums(

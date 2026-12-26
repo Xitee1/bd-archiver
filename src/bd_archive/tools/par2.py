@@ -96,7 +96,21 @@ def verify(par2_index: Path, *, base_dir: Path | None = None) -> VerifyResult:
     return VerifyResult.BROKEN
 
 
-def repair(par2_index: Path) -> bool:
+def repair(par2_index: Path, *, base_dir: Path | None = None) -> bool:
+    """Repair files next to the index, or below base_dir with the index elsewhere.
+
+    par2 only reads the PAR2 files, so they may be on a disc. It keeps each damaged
+    version as <file>.1; its purge option would delete the PAR2 files as well.
+    """
+    if base_dir is not None:
+        progress = Par2ScanProgress(base_dir)
+        r = run(
+            ["par2", "repair", f"-B{base_dir.resolve()}", str(par2_index.resolve())],
+            check=False,
+            output_transform=progress,
+        )
+        print(progress.finish(), end="", flush=True)
+        return r.returncode == 0
     # Repair's Loading /
     # Constructing / Verifying steps all use \r-updated progress that
     # the line-buffered streamer would swallow.

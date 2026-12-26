@@ -7,6 +7,8 @@ from pathlib import Path
 from bd_archive.archive.checksums import verify_slice
 from bd_archive.archive.dar_archive import DiscArchive, find_disc_archives
 from bd_archive.archive.disc import DiscIO, LoopMountError, loop_mounted
+from bd_archive.archive.raw import RawDisc, find_raw_disc
+from bd_archive.commands.extract_raw import extract_raw
 from bd_archive.constants import EXTRACT_MARKER_NAME
 from bd_archive.shell.deps import check_deps
 from bd_archive.shell.format import human_bytes
@@ -228,7 +230,7 @@ def _resolve_iso_paths(raw_paths: list[str]) -> list[Path]:
     for raw in raw_paths:
         p = Path(raw)
         if p.is_dir():
-            if find_disc_archives(p):
+            if find_raw_disc(p) or find_disc_archives(p):
                 found = [p]
             else:
                 folders = sorted(d for d in p.glob("disc_*") if d.is_dir())
@@ -239,7 +241,7 @@ def _resolve_iso_paths(raw_paths: list[str]) -> list[Path]:
                 found = folders or images
             if not found:
                 log.error(
-                    f"No DAR disc folders or disc_*.iso found in {p}; "
+                    f"No disc folders or disc_*.iso found in {p}; "
                     "use the discs_... folder that create reported"
                 )
                 sys.exit(1)
@@ -393,9 +395,34 @@ def _check_output_dir(output_dir: Path, work_dir: Path) -> str | None:
     return None
 
 
-def cmd_extract(args):
-    check_deps("dar", "par2")
+def _extract_raw_discs(source: _DeviceSource | _IsoSource, disc: RawDisc, output_dir: Path):
+    """Copy the opened raw disc, and all further ones if the inputs are known up front."""
+    intact = True
+    number = 1
+    while True:
+        log.step(f"Copy raw disc {number}")
+        try:
+            intact &= extract_raw(disc, output_dir)
+        except OSError as exc:
+            raise ValueError(f"Copying stopped: {exc}") from exc
+        finally:
+            source.close_current()
+        number += 1
+        mounted = source.open_next(number) if isinstance(source, _IsoSource) else None
+        if mounted is None:
+            break
+        found = find_raw_disc(mounted)
+        if found is None:
+            source.close_current()
+            raise ValueError("Raw and DAR discs cannot be extracted together")
+        disc = found
+    if not intact:
+        log.error(f"Copied with damaged files to {output_dir}")
+        sys.exit(1)
+    log.ok(f"Copy complete: {output_dir}")
 
+
+def cmd_extract(args):
     # Resolve the disc source first: bad --iso paths and a failed drive
     # detection abort here, before the output dir exists.
     source: _DeviceSource | _IsoSource
@@ -420,16 +447,28 @@ def cmd_extract(args):
                     )
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Guard before anything (incl. staging) is created in the output dir:
-    # a refused run must not leave litter in a directory we don't own.
-    marker_chain = _check_output_dir(output_dir, work_dir)
+    log.step("Restore from discs")
+    source.log_source()
+    log.info(f"Output:   {output_dir}")
+
+    # The first disc decides between copying raw discs and restoring DAR archives.
+    first_disc = source.open_next(1)
+    try:
+        raw_disc = find_raw_disc(first_disc) if first_disc is not None else None
+        if raw_disc is None:
+            check_deps("dar", "par2")
+            # Guard before anything (incl. staging) is created in the output dir:
+            # a refused run must not leave litter in a directory we don't own.
+            marker_chain = _check_output_dir(output_dir, work_dir)
+    except BaseException:
+        source.close_current()
+        raise
+    if raw_disc is not None:
+        _extract_raw_discs(source, raw_disc, output_dir)
+        return
 
     staging = work_dir / "slices"
     staging.mkdir(parents=True, exist_ok=True)
-
-    log.step("Restore archive from discs")
-    source.log_source()
-    log.info(f"Output:   {output_dir}")
     log.info(f"Staging:  {staging}")
     source.log_hint()
 
@@ -448,7 +487,8 @@ def cmd_extract(args):
         # ── 1. Mount disc ─────────────────────────────────────────────────
         # None = the source is done handing out discs ('e' pressed on a
         # drive, list exhausted on --iso) → proceed to extraction.
-        mounted = source.open_next(target)
+        mounted = first_disc if first_disc is not None else source.open_next(target)
+        first_disc = None
         if mounted is None:
             break
 
