@@ -321,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     bu.add_argument(
         "--skip-fit-check",
         action="store_true",
-        help="Skip capacity checks, including too-small and oversized-media checks",
+        help="Skip size checks. An unformatted BD-RE still prompts for formatting.",
     )
     bu.add_argument(
         "--accept-folder-changes",

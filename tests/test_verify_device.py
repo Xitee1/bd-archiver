@@ -200,6 +200,7 @@ class BurnVerifyTests(unittest.TestCase):
         other.mount_with_retry.return_value = (self.root, "")
         wait = Mock(return_value=found)
         with (
+            patch("bd_archive.commands.burn.prepare_disc_capacity", return_value=None),
             patch("bd_archive.commands.burn.prompt_disc"),
             patch("bd_archive.commands.burn.time.sleep"),
             patch("bd_archive.commands.burn.udev.is_available", return_value=True),

@@ -32,6 +32,10 @@ with `burn --write-timeout SECONDS`. A 512 MiB ring buffer keeps the drive fed
 while reading the source pauses; raise it with `burn --buffer SIZE` for slow or
 unreliable source storage such as a NAS with hard disks.
 
+When `create` or `burn` detects a blank, unformatted BD-RE, it offers to format
+it in the selected drive. Press Enter to format and continue, or answer `n` to
+cancel. This prompt also appears with `create -y` and `burn --skip-fit-check`.
+
 SHA-512 checksums help detect damaged data, while optional PAR2 recovery can
 reconstruct missing or corrupted bytes within its recovery limits. The
 [verification](https://github.com/Xitee1/bd-archiver/wiki/Verification) and

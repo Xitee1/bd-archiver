@@ -291,6 +291,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             buffer=DEFAULT_RING_BUFFER,
         )
         with (
+            patch("bd_archive.commands.burn.prepare_disc_capacity", return_value=None),
             patch("bd_archive.commands.burn.prompt_disc"),
             patch("bd_archive.commands.burn.time.sleep"),
             patch("bd_archive.commands.burn.styled_input", side_effect=AssertionError("retry")),

@@ -12,6 +12,7 @@ from pathlib import Path
 
 from bd_archive import __version__
 from bd_archive.archive.content_dates import ContentDate, scan_dates
+from bd_archive.archive.disc import prepare_disc_capacity
 from bd_archive.archive.disc_folder import (
     SINGLE_DISC,
     DiscFolder,
@@ -52,7 +53,6 @@ from bd_archive.constants import (
 from bd_archive.shell.deps import check_deps
 from bd_archive.shell.format import human_bytes
 from bd_archive.tools import mkisofs, par2
-from bd_archive.tools.mediainfo import detect_disc_capacity
 from bd_archive.tools.optical import resolve_device
 from bd_archive.tools.software import software_info
 from bd_archive.ui.logger import log
@@ -290,7 +290,7 @@ def _create_raw(args):
     capacity = args.bytes
     if capacity is None:
         device = resolve_device(args.device)
-        capacity = detect_disc_capacity(device)
+        capacity = prepare_disc_capacity(device)
         if capacity is None or capacity <= 0:
             raise ValueError(f"No writable disc detected at {device}; insert one or use --bytes")
 

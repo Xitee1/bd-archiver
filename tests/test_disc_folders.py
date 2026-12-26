@@ -205,7 +205,7 @@ class DiscFolderTests(unittest.TestCase):
             with (
                 self.subTest(capacity=capacity),
                 patch("bd_archive.commands.burn.prompt_disc"),
-                patch("bd_archive.commands.burn.detect_disc_capacity", return_value=capacity),
+                patch("bd_archive.commands.burn.prepare_disc_capacity", return_value=capacity),
                 patch("bd_archive.tools.mkisofs.estimate_size", return_value=100),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
@@ -265,6 +265,7 @@ class DiscFolderTests(unittest.TestCase):
         drive = Mock(device="/dev/test")
         output = io.StringIO()
         with (
+            patch("bd_archive.commands.burn.prepare_disc_capacity", return_value=None),
             patch(
                 "bd_archive.commands.burn.prompt_disc",
                 side_effect=lambda *a: (folder.root / "extra").write_bytes(b"x"),
@@ -282,6 +283,7 @@ class DiscFolderTests(unittest.TestCase):
         drive = Mock(device="/dev/test")
         drive.burn_folder.side_effect = lambda *a, **k: (folder.root / "late").touch()
         with (
+            patch("bd_archive.commands.burn.prepare_disc_capacity", return_value=None),
             patch("bd_archive.commands.burn.prompt_disc"),
             patch("bd_archive.tools.mkisofs.estimate_size", return_value=100),
             contextlib.redirect_stdout(io.StringIO()),
