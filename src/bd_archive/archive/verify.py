@@ -131,7 +131,7 @@ def verify_disc(
         if not post_burn:
             log.info(f"SHA-512 check: {manifest.relative_to(disc_path)} (no PAR2 recovery)")
         try:
-            verify_manifest(manifest, base_dir, expected_files=expected_files)
+            verify_manifest(manifest, base_dir, disc_root=disc_path, expected_files=expected_files)
         except (OSError, ValueError) as exc:
             log.error(f"SHA-512 verification failed: {exc}")
             log.info("No recovery data")
