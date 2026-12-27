@@ -2,7 +2,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from bd_archive.archive.checksums import verify_manifest
+from bd_archive.archive.checksums import ChecksumErrors, verify_manifest
 from bd_archive.archive.dar_archive import parse_dar_filename
 from bd_archive.archive.par2_check import Par2Report, check_par2
 from bd_archive.archive.raw import find_raw_disc
@@ -131,9 +131,11 @@ def verify_disc(
         if not post_burn:
             log.info(f"SHA-512 check: {manifest.relative_to(disc_path)} (no PAR2 recovery)")
         try:
-            verify_manifest(manifest, base_dir, expected_files=expected_files)
+            verify_manifest(manifest, base_dir, disc_root=disc_path, expected_files=expected_files)
         except (OSError, ValueError) as exc:
-            log.error(f"SHA-512 verification failed: {exc}")
+            errors = exc.errors if isinstance(exc, ChecksumErrors) else [str(exc)]
+            for error in errors:
+                log.error(f"SHA-512 verification failed: {error}")
             log.info("No recovery data")
             log.info("Repair possible: no")
             check_failed = True

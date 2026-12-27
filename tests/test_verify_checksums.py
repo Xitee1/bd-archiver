@@ -264,7 +264,18 @@ class ChecksumVerificationTests(unittest.TestCase):
                     self.assertTrue(output.endswith("[ ERR]  Verification FAILED\n"))
 
     def test_sha512_output_without_recovery_data(self):
-        self.raw_v3()
+        folder = self.disc / "Films/Holiday"
+        folder.mkdir(parents=True)
+        names = ("arrival", "beach", "lake", "town", "pier", "sunset", "home")
+        files = [folder / f"{name}.mkv" for name in names]
+        metadata = self.disc / RAW_METADATA_DIR
+        metadata.mkdir()
+        (metadata / RAW_V3_MARKER).touch()
+        digest = hashlib.sha512(b"video").hexdigest()
+        with (metadata / "checksums.sha512").open("w") as manifest:
+            for path in files:
+                path.write_bytes(b"video")
+                manifest.write(f"{digest}  {path.relative_to(self.disc)}\n")
         header = (
             "\n── Verifying: sample ──\n"
             "[INFO]  SHA-512 check: .bd-archive/checksums.sha512 (no PAR2 recovery)\n"
@@ -276,18 +287,56 @@ class ChecksumVerificationTests(unittest.TestCase):
             "[  OK]  Verification passed\n",
         )
         self.assertEqual(self.verify(VerifyResult.OK, post_burn=True), "[INFO]  No recovery data\n")
+        (folder / "town.mkv").write_bytes(b"changed")
+
+        def open_file(path, mode):
+            if path.name in ("beach.mkv", "sunset.mkv"):
+                stream = Mock()
+                stream.read.side_effect = [b"vi", OSError(errno.EIO, "Input/output error")]
+                return contextlib.nullcontext(stream)
+            return open(path, mode)
+
         failure = (
-            "[ ERR]  SHA-512 verification failed: [Errno 5] Input/output error\n"
+            "[ ERR]  SHA-512 verification failed: Films/Holiday/beach.mkv"
+            " - unreadable (Input/output error)\n"
+            "[ ERR]  SHA-512 verification failed: SHA-512 mismatch: Films/Holiday/town.mkv\n"
+            "[ ERR]  SHA-512 verification failed: Films/Holiday/sunset.mkv"
+            " - unreadable (Input/output error)\n"
             "[INFO]  No recovery data\n"
             "[INFO]  Repair possible: no\n"
             "[ ERR]  Verification FAILED\n"
         )
-        with patch(
-            "bd_archive.archive.checksums._hash_file_sha512",
-            side_effect=OSError(errno.EIO, "Input/output error"),
-        ):
+        for post_burn in (False, True):
+            with patch("bd_archive.archive.checksums.open", side_effect=open_file) as opened:
+                output = self.verify(VerifyResult.BROKEN, post_burn=post_burn)
+            self.assertEqual(output, failure if post_burn else header + failure)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], files)
+
+    def test_sha512_errors_name_the_dar_slice_relative_to_the_disc(self):
+        target, _ = self.slice(directory=self.disc / "Test-gen1")
+        header = (
+            "\n── Verifying: sample ──\n"
+            "[INFO]  SHA-512 check: Test-gen1/Test-gen1.0001.dar.sha512 (no PAR2 recovery)\n"
+        )
+        failure = (
+            "[ ERR]  SHA-512 verification failed: Test-gen1/Test-gen1.0001.dar"
+            " - unreadable (Input/output error)\n"
+            "[INFO]  No recovery data\n"
+            "[INFO]  Repair possible: no\n"
+            "[ ERR]  Verification FAILED\n"
+        )
+        error = OSError(errno.EIO, "Input/output error", str(target))
+        with patch("bd_archive.archive.checksums.open", side_effect=error):
             self.assertEqual(self.verify(VerifyResult.BROKEN), header + failure)
             self.assertEqual(self.verify(VerifyResult.BROKEN, post_burn=True), failure)
+
+        target.write_bytes(b"damaged")
+        for post_burn in (False, True):
+            self.assertIn(
+                "[ ERR]  SHA-512 verification failed: SHA-512 mismatch: "
+                "Test-gen1/Test-gen1.0001.dar\n",
+                self.verify(VerifyResult.BROKEN, post_burn=post_burn),
+            )
 
     def test_post_burn_uses_sha512_without_hardware(self):
         self.slice()

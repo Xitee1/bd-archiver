@@ -8,6 +8,14 @@ from bd_archive.ui.progress import Progress
 HASH_CHUNK_SIZE = 65536
 
 
+class ChecksumErrors(ValueError):
+    """Unreadable files and checksum mismatches in manifest order."""
+
+    def __init__(self, errors: list[str]):
+        super().__init__("\n".join(errors))
+        self.errors = errors
+
+
 def _unescape_checksum_name(match: re.Match) -> str:
     escapes = {"\\": "\\", "n": "\n", "r": "\r"}
     if match[1] not in escapes:
@@ -54,10 +62,12 @@ def verify_manifest(
     manifest: Path,
     base_dir: Path,
     *,
+    disc_root: Path | None = None,
     expected_files: set[Path] | None = None,
 ) -> None:
     """Verify GNU SHA-512 records, raising on missing, malformed or damaged data.
 
+    disc_root keeps the DAR archive folder in read errors and checksum mismatches.
     expected_files requires complete coverage when the payload is known.
     """
     records = read_manifest(manifest, base_dir)
@@ -67,10 +77,22 @@ def verify_manifest(
     if expected_files is not None and records.keys() != expected_files:
         raise ValueError(f"SHA-512 manifest does not cover the expected files: {manifest}")
     total = sum(path.stat().st_size for path in records)
+    errors = []
     with Progress("SHA-512", total) as progress:
         for target, digest in records.items():
-            if _hash_file_sha512(target, progress.advance) != digest:
-                raise ValueError(f"SHA-512 mismatch: {target}")
+            name = target.relative_to(disc_root or base_dir)
+            try:
+                actual = _hash_file_sha512(target, progress.advance)
+            except OSError as exc:
+                errors.append(f"{name} - unreadable ({exc.strerror or exc})")
+                if isinstance(exc, FileNotFoundError):
+                    break
+                continue
+            if actual != digest:
+                errors.append(f"SHA-512 mismatch: {name}")
+        if errors:
+            # Clear the live progress line before reporting the failed check.
+            raise ChecksumErrors(errors)
 
 
 def _hash_file_sha512(path: Path, progress: Callable[[int], None] | None = None) -> str:
