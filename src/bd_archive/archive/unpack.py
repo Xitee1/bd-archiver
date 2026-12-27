@@ -22,7 +22,7 @@ from pathlib import Path
 
 from bd_archive.archive.dar_archive import slice_number
 from bd_archive.constants import EXTRACT_MARKER_NAME
-from bd_archive.shell.format import human_bytes
+from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.tools import dar
 from bd_archive.ui.logger import log
 
@@ -32,7 +32,12 @@ _CHATTR_FLAGS = 0x3C0FF  # those dar stores
 
 
 def disc_list(numbers: Iterable[int]) -> str:
-    """`1-3, 5` for {1, 2, 3, 5}."""
+    """`3, 4` for {3, 4}."""
+    return ", ".join(map(str, sorted(numbers)))
+
+
+def disc_ranges(numbers: Iterable[int]) -> str:
+    """`1-3, 5` for {1, 2, 3, 5}, for missing discs, which can be many."""
     parts: list[list[int]] = []
     for n in sorted(numbers):
         if parts and parts[-1][-1] == n - 1:
@@ -206,6 +211,10 @@ class Unpacker:
             self.generations[number] = gen
         return self.generations[number]
 
+    def label(self, gen: Generation, discs: str) -> str:
+        """What a status line is about; names the generation if there are several."""
+        return f"Gen {gen.number}, disc {discs}" if len(self.generations) > 1 else f"Disc {discs}"
+
     def staged(self, gen: Generation) -> set[int]:
         return {
             n
@@ -230,7 +239,8 @@ class Unpacker:
             if catalog is not None and not gen.entries:
                 entries, complete = dar.list_entries(catalog)
                 if not complete:
-                    raise ValueError(f"Cannot read the catalog {catalog.name}")
+                    name = min(catalog.parent.glob(f"{catalog.name}.*.dar")).name
+                    raise ValueError(f"Catalog: {name} not readable")
                 self._learn(gen, entries)
             self._update_final()
             gen.source = None
@@ -359,7 +369,8 @@ class Unpacker:
                 with contextlib.suppress(OSError):
                     done += current.lstat().st_size
             percent = min(99, done * 100 // max(1, sum(self._sizes.values())))
-            return f"unpacking disc {disc_list(gen.unpacking)}: {percent}%"
+            label = self.label(gen, disc_list(gen.unpacking)).replace("Disc", "disc")
+            return f"unpacking {label}: {percent}%"
 
     def stop(self):
         """Stop dar and the thread. What is unpacked stays for the next start."""
@@ -405,8 +416,8 @@ class Unpacker:
             self._sizes = {p: gen.entries[p].size for p in files if gen.entries[p].has_data}
             self._done, self._current = 0, None
             self._running = dar.Running(lambda path: self._entered(run, path))
-            title = f"disc {disc_list(gen.unpacking)} ({gen.basename})"
-            log.info(f"Unpacking {title}...")
+            label = self.label(gen, disc_list(gen.unpacking))
+            log.info(f"{label}: unpacking")
         run.mkdir(parents=True)
         for path in files:
             if not gen.entries[path].has_data:
@@ -439,7 +450,7 @@ class Unpacker:
         if result.returncode and not stopped_at_gap and not result.corrupted:
             for line in filter(None, result.lines):
                 log.error(f"  [dar] {line}")
-            raise ValueError(f"dar could not unpack {title} (exit {result.returncode})")
+            raise ValueError(f"{label}: unpacking failed, dar exit code {result.returncode}")
 
         finished = run.with_suffix("")
         run.rename(finished)
@@ -453,7 +464,7 @@ class Unpacker:
                 elif entry.has_attributes or is_complete(finished / path, entry):
                     gen.found[path] = finished
             size = sum(gen.entries[p].size for p in files if p in gen.found and p in self._sizes)
-            log.ok(f"Unpacked {title}: {len(files)} file(s), {human_bytes(size)}")
+            log.ok(f"{label}: unpacked ({count_text(len(files), 'file')}, {human_bytes(size)})")
             gen.read |= staged
             gen.unpacking = set()
             self._release(gen, staged, source.header)
@@ -476,7 +487,10 @@ class Unpacker:
             others = set().union(*(slices for slices in waiting if number in slices))
             others -= staged | gen.queue
             if others:
-                log.info(f"Disc {number}: {count} file(s) continue on disc {disc_list(others)}")
+                log.info(
+                    f"{self.label(gen, str(number))}: {count_text(count, 'file')} incomplete, "
+                    f"disc {disc_ranges(others)} missing"
+                )
         for path in self.slices.glob(f"{gen.basename}.[0-9]*.dar"):
             number = slice_number(path.name)
             if number in staged - needed - {header}:

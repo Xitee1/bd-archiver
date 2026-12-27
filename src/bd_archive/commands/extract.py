@@ -295,8 +295,7 @@ def _check_output_dir(output_dir: Path, work_dir: Path):
     ]
     if foreign:
         log.error(f"Output dir {output_dir} already contains data (e.g. '{foreign[0].name}').")
-        log.info("Refusing to restore into a directory holding foreign data.")
-        log.info("Choose an empty -o directory.")
+        log.info("Output: not empty, choose an empty folder with -o")
         log.info(
             f"(To resume a pre-existing extract made with an older version, create "
             f"'{EXTRACT_MARKER_NAME}' in it containing the chain name.)"

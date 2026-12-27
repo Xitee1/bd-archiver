@@ -368,9 +368,21 @@ class DiscOrderTests(_ArchiveCase):
                 after = self.state()
                 for rel, value in before.items():
                     self.assertEqual(after[rel], value, rel)
-                self.assertIn("reading only the archive header and the catalog", output)
-                self.assertEqual("Insert disc" in output, order[0] == 6)
-                self.assertEqual("is needed again to read it" in output, order == (4, 6, 3, 6))
+                lines = output.splitlines()
+                for line in (
+                    "[INFO]  Disc 6: already restored, reading header and catalog",
+                    "[  OK]  Disc 6: header and catalog read",
+                    f"[INFO]  Disc {'3, 4' if order == (4, 3, 6) else 4}: unpacking",
+                    "[  OK]  Disc 4: copied",
+                    f"[INFO]  Moving files to {self.out}",
+                    "[WARN]  Disc 1-5: missing, files listed in missing-files.txt",
+                ):
+                    self.assertIn(line, lines)
+                self.assertRegex(output, r"\[  OK\]  Disc [34, ]+: unpacked \(\d+ files, .+iB\)")
+                first = "[INFO]  Disc 6: already restored, insert missing discs first"
+                self.assertEqual(first in lines, order[0] == 6)
+                needed = "[INFO]  Disc 1 or the last disc is needed to read it"
+                self.assertEqual(lines.count(needed), {(4, 3, 6): 2, (4, 6, 3, 6): 2}.get(order, 1))
 
     def test_disc_inserted_again_while_dar_still_unpacks_another(self):
         self.restore(5, 6, "e", code=1)
@@ -389,7 +401,7 @@ class DiscOrderTests(_ArchiveCase):
             mock.patch.object(dar.Running, "has_left", has_left),
         ):
             output = self.restore(4, 6, 3, 6, "e", code=1)
-        self.assertLess(output.index("Copying disc 3"), output.index("Unpacked disc 4"))
+        self.assertLess(output.index("Copying disc 3"), output.index("Disc 4: unpacked"))
         self.assertEqual(self.runs.call_count, 2)
         self.assertEqual(self.copied, ["A-gen1.0004.dar", "A-gen1.0003.dar"])
         self.assert_restored((5, 6), (3, 4, 6))
@@ -399,8 +411,8 @@ class DiscOrderTests(_ArchiveCase):
         before = self.state()
         output = self.restore(5, 6, "e", code=1)
         self.assertEqual(self.copied, [])
-        self.assertIn("Disc 5: everything on it is already there\n", output)
-        self.assertIn("Insert disc 1-4 first, then this one again", output)
+        self.assertIn("[INFO]  Disc 5: already restored, skipped\n", output)
+        self.assertIn("[INFO]  Disc 6: already restored, insert missing discs first\n", output)
         self.assertEqual(self.state(), before)
         self.assert_restored((4, 5, 6))
 
@@ -415,8 +427,8 @@ class DiscOrderTests(_ArchiveCase):
         os.utime(folder, (before.st_atime, before.st_mtime))
         # Only the catalog shows that something of disc 2 is missing.
         output = self.restore(2, 1, 2, 1, "e", code=1)
-        self.assertIn("Disc 2: everything on it is already there", output)
-        self.assertIn("Insert disc 2-6 first, then this one again", output)
+        self.assertIn("[INFO]  Disc 2: already restored, skipped\n", output)
+        self.assertIn("[INFO]  Disc 1: already restored, insert missing discs first\n", output)
         self.assertEqual(self.copied, ["A-gen1.0002.dar"])
         self.assert_restored((1, 2, 3))
 
@@ -428,7 +440,8 @@ class DiscOrderTests(_ArchiveCase):
             6, 4, self.wait_for_runs(2), lambda: seen.append(waiting.exists()), 3, "e", code=1
         )
         self.assertEqual(seen, [True])
-        self.assertRegex(output, r"Disc 4: 2 file\(s\) continue on disc 3, 5")
+        self.assertIn("[INFO]  Disc 4: 2 files incomplete, disc 3, 5 missing\n", output)
+        self.assertIn("[INFO]  Disc 6: 1 file incomplete, disc 5 missing\n", output)
         self.assertEqual((self.out / split).read_bytes(), (self.src / split).read_bytes())
         self.assert_restored((3, 4, 6))
 
@@ -516,9 +529,10 @@ class DiscOrderTests(_ArchiveCase):
         slices = self.work / "slices"
         self.assertIn(f"[INFO]  The copied discs stay in {slices} and are used next time", output)
         self.assertEqual(self.state(), {})
-        output = self.restore(6, "e", code=1)
+        output = self.restore(4, 6, "e", code=1)
         self.assertEqual(self.copied, ["A-gen1.0006.dar"])
-        self.assertIn(f"Found disc 3-4: Gen 1 in {slices}", output)
+        self.assertIn("[INFO]  Disc 3, 4: copy found\n", output)
+        self.assertIn("[INFO]  Disc 4: already copied, skipped\n", output)
         self.prompt.assert_not_called()
         self.assert_restored((3, 4, 6))
 
@@ -625,7 +639,9 @@ class DiscOrderTests(_ArchiveCase):
         with mock.patch.object(dar, "installed_version", return_value=(2, 7, 17)):
             output = self.restore(1, 2, 4, "e", code=1)
             self.assertIn(
-                "Skipping discs without the last disc needs dar 2.8.0 (installed: 2.7.17)", output
+                "[WARN]  dar: version 2.7.17 found, 2.8.0 or later is needed to skip missing "
+                "discs\n",
+                output,
             )
             files, _ = self.report()
             for rel, needed in self.slices[1].items():
@@ -646,16 +662,31 @@ class DiscOrderTests(_ArchiveCase):
 
     def test_catalog_given_by_the_user(self):
         path = self.archive / "A-gen1-catalog.0001.dar"
-        with mock.patch.object(extract_dar, "styled_input", side_effect=["nothing", str(path)]):
-            output = self.restore(4, "c", "c", "e", "q")
-        self.assertIn("Catalog file does not exist: nothing", output)
-        self.assertIn("[  OK]  A-gen1-catalog.0001.dar found", output)
-        self.assertIn("disc 1 or the last disc is still needed", output)
+        entered = [self.root / "A-gen2-catalog.0001.dar", self.archive / "A-gen1.0001.dar"]
+        for name in ("B-gen1-catalog.0001.dar", "A-gen1-catalog.0001.dar"):
+            entered.append(self.root / name)
+            entered[-1].write_bytes(b"no catalog")
+        entered.append(path)
+        with mock.patch.object(extract_dar, "styled_input", side_effect=map(str, entered)):
+            output = self.restore(4, *"ccccc", "e", "q")
+        lines = [line for line in output.splitlines() if "Catalog: " in line]
+        self.assertEqual(
+            lines,
+            [
+                "[ ERR]  Catalog: A-gen2-catalog.0001.dar not found, wrong path?",
+                "[ ERR]  Catalog: A-gen1.0001.dar is not a catalog",
+                "[ ERR]  Catalog: B-gen1-catalog.0001.dar belongs to chain 'B', chain 'A' expected",
+                "[ ERR]  Catalog: A-gen1-catalog.0001.dar not readable",
+                "[  OK]  Catalog: A-gen1-catalog.0001.dar found",
+                "[INFO]  Catalog: created with dar older than 2.9.0, disc 1 or the last disc is "
+                "needed",
+            ],
+        )
         self.assertIn("Nothing can be unpacked yet", output)
         # As if dar 2.9.0 had written it: dar gets no header slice then.
         with (
             mock.patch.object(dar, "catalog_has_layout", return_value=True),
-            self.assertRaisesRegex(ValueError, "dar could not unpack disc 4"),
+            self.assertRaisesRegex(ValueError, "Disc 4: unpacking failed, dar exit code 4"),
         ):
             self.restore("e", catalogs=(1,))
         self.assertIsNone(self.runs.call_args.kwargs.get("header"))
@@ -720,7 +751,10 @@ class GenerationTests(_ArchiveCase):
         ):
             with self.subTest(name):
                 self.out = self.root / f"out-{name}"
-                self.restore(*order, "e")
+                output = self.restore(*order, "e")
+                gen, disc = order[-1]
+                self.assertIn(f"[  OK]  Gen {gen}, disc {disc}: copied\n", output)
+                self.assertRegex(output, rf"Gen {gen}, disc ([\d, ]+, )?{disc}: unpacking\n")
                 self.assert_equals_source()
 
     def test_second_generation_later(self):
@@ -739,12 +773,17 @@ class GenerationTests(_ArchiveCase):
         (self.out / EXTRACT_MARKER_NAME).write_text("A\ngen 1: discs\ngen 2: discs\n")
         (self.out / "d" / "f07.bin").unlink()
         output = self.restore(*self.first, "e", code=1)
-        self.assertIn("Output dir holds Gen 2 of chain 'A'", output)
-        self.assertIn("Insert disc 1 of Gen 2 as well", output)
+        self.assertIn(
+            "[ ERR]  Gen 2: newer files already restored, its catalog is needed\n"
+            "[INFO]  Insert disc 1 of Gen 2 or pass its catalog with --catalog\n"
+            f"[INFO]  Unpacked files: kept in {self.work}/unpack for the next start\n",
+            output,
+        )
         gone.pop("d/f07.bin")
         self.assertEqual(self.state().keys(), gone.keys())
         # With the catalog of generation 2, only what is still current comes back.
-        self.restore("e", code=1, catalogs=(2,))
+        output = self.restore("e", code=1, catalogs=(2,))
+        self.assertIn("[INFO]  Gen 1: unpacked files found\n", output)
         self.assertEqual((self.out / "d/f07.bin").read_bytes(), before["d/f07.bin"][1])
         self.assertFalse((self.out / self.gone).exists())
         self.assertEqual(self.report()[0], [self.changed[0]])
@@ -760,6 +799,19 @@ class GenerationTests(_ArchiveCase):
         self.assertEqual(
             (self.out / self.changed[1]).read_bytes(), (self.src / self.changed[1]).read_bytes()
         )
+
+    def test_lines_for_missing_and_damaged_parts(self):
+        name = "A-gen2-catalog.0001.dar"
+        with (self.archive / name).open("r+b") as f:
+            f.write(b"damaged")
+        output = self.restore(*self.second, "e", code=1)
+        self.assertIn(f"[WARN]  Catalog: {name} failed sha512, skipped\n", output)
+        self.assertIn("[WARN]  Gen 1: missing, its files and deletions are not applied\n", output)
+        output = self.restore((2, 2), "e", code=1)
+        self.assertIn("[INFO]  Output: nothing to restore\n", output)
+        (self.out / EXTRACT_MARKER_NAME).unlink()
+        output = self.restore((2, 1), code=1)
+        self.assertIn("[INFO]  Output: not empty, choose an empty folder with -o\n", output)
 
     def test_part_of_the_second_generation(self):
         self.restore(*self.first, "e")

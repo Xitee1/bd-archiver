@@ -21,7 +21,14 @@ from bd_archive.archive.dar_archive import (
     parse_dar_filename,
     slice_number,
 )
-from bd_archive.archive.unpack import Generation, Listed, Record, Unpacker, disc_list
+from bd_archive.archive.unpack import (
+    Generation,
+    Listed,
+    Record,
+    Unpacker,
+    disc_list,
+    disc_ranges,
+)
 from bd_archive.constants import CORRUPTED_FILES_NAME, MISSING_FILES_NAME
 from bd_archive.shell.format import human_bytes
 from bd_archive.tools import dar, par2
@@ -243,14 +250,14 @@ def resolve_catalog(raw: str, chain: str) -> tuple[int, str, Path]:
     """
     path = Path(raw).expanduser()
     if not path.is_file():
-        raise ValueError(f"Catalog file does not exist: {path}")
+        raise ValueError(f"Catalog: {path.name} not found, wrong path?")
     parsed = parse_dar_filename(path.name)
     if parsed is None or not parsed[2]:
-        raise ValueError(f"Not a catalog file (<name>[-gen<N>]-catalog.NNNN.dar): '{path.name}'")
+        raise ValueError(f"Catalog: {path.name} is not a catalog")
     name, gen, _ = parsed
     if name != chain:
         raise ValueError(
-            f"Catalog '{path.name}' belongs to chain '{name}', but this restore is for '{chain}'."
+            f"Catalog: {path.name} belongs to chain '{name}', chain '{chain}' expected"
         )
     basename = dar_basename(path.name)
     return gen, basename.removesuffix("-catalog"), path.parent / basename
@@ -341,15 +348,17 @@ class DarRestore:
             self._add_catalog(raw)
         names = {dar_basename(path.name) for path in self.slices.glob("*.dar")}
         names |= {path.name for path in self.unpack.iterdir() if path.is_dir()}
+        found: list[Generation] = []
         for name in sorted(names):
             parsed = parse_dar_filename(f"{name}.1.dar")
             if parsed is None or parsed[2] or parsed[0] != record.chain:
                 continue
-            gen = self.unpacker.generation(parsed[1], name)
+            found.append(self.unpacker.generation(parsed[1], name))
+        for gen in found:
             if staged := self.unpacker.staged(gen):
-                log.info(f"Found disc {disc_list(staged)}: Gen {gen.number} in {self.slices}")
+                log.info(f"{self.unpacker.label(gen, disc_list(staged))}: copy found")
             if gen.runs:
-                log.info(f"Found unpacked files: Gen {gen.number} in {self.unpack}")
+                log.info(f"Gen {gen.number}: unpacked files found")
             self.unpacker.add(gen, staged)
 
     def _adopt_chain(self, archives: list[DiscArchive]):
@@ -416,7 +425,7 @@ class DarRestore:
                 if not _catalog_files(self.slices, gen.basename):
                     _copy(_catalog_files(archive.directory, gen.basename), self.incoming)
                 copied.append((gen, archive, _copy(list(files.values()), self.incoming)))
-                log.ok(f"  {len(files)} slice(s) copied")
+                log.ok(f"{self.unpacker.label(gen, disc_list(files))}: copied")
         finally:
             self.source.close_current()
         self._check_copies(copied)
@@ -433,12 +442,13 @@ class DarRestore:
         and the catalog directly from it. Returns False if it has to be copied."""
         unpacker = self.unpacker
         assert unpacker is not None
-        label = "Disc " + ", ".join(disc_list(files) for _, _, files in discs)
+        labels = [unpacker.label(gen, disc_list(files)) for gen, _, files in discs]
         if any(set(files) <= unpacker.staged(gen) for gen, _, files in discs):
-            log.info(f"{label}: already copied")
+            for label in labels:
+                log.info(f"{label}: already copied, skipped")
             return True
-        missing: set[int] = set()
-        for gen, archive, files in discs:
+        missing = False
+        for label, (gen, archive, files) in zip(labels, discs, strict=True):
             if gen.source is not None:
                 continue
             links = list(files.values())
@@ -453,31 +463,24 @@ class DarRestore:
                     if not unpacker.has_everything_of(gen, set(files)):
                         return False
                     if gen.source is None or not gen.queue:
-                        if gen.source is not None:
-                            missing |= unpacker.missing_discs(gen)
+                        if gen.source is not None and unpacker.missing_discs(gen):
+                            missing = True
                         continue
-                    log.info(
-                        f"{label}: everything on it is already there, "
-                        f"reading only the archive header and the catalog"
-                    )
+                    log.info(f"{label}: already restored, reading header and catalog")
                 while unpacker.is_reading(gen, linked[0]):
-                    self._show(unpacker.status() or "waiting for the unpacking")
+                    self._show(unpacker.status() or "reading header and catalog")
                     time.sleep(0.1)
                 self._show("")
-                log.ok(f"{label}: not needed any more")
+                log.ok(f"{label}: header and catalog read")
                 return True
             finally:
                 with unpacker.lock:
                     for link in linked:
                         link.unlink(missing_ok=True)
                     unpacker.open(gen)
-        if missing:
-            log.info(
-                f"{label}: everything on it is already there. "
-                f"Insert disc {disc_list(missing)} first, then this one again"
-            )
-        else:
-            log.info(f"{label}: everything on it is already there")
+        state = "insert missing discs first" if missing else "skipped"
+        for label in labels:
+            log.info(f"{label}: already restored, {state}")
         return True
 
     def _check_copies(self, copied: list[tuple[Generation, DiscArchive, list[Path]]]):
@@ -490,7 +493,7 @@ class DarRestore:
                 for path in catalogs:
                     path.replace(self.slices / path.name)
             elif catalogs:
-                log.warn(f"Catalog: {gen.basename} failed sha512 — discarding")
+                log.warn(f"Catalog: {catalogs[0].name} failed sha512, skipped")
         failed: list[tuple[Path, DiscArchive]] = []
         paths = [(path, archive) for _, archive, files in copied for path in files]
         for path, archive in paths:
@@ -537,20 +540,19 @@ class DarRestore:
                 continue
             prefix = f"Gen {gen.number}: " if len(self.unpacker.generations) > 1 else ""
             staged = self.unpacker.staged(gen)
-            again = " again" if gen.read or gen.unpacking else ""
             if 1 in staged and gen.entries:
                 needed, installed = (
                     ".".join(map(str, version))
                     for version in (dar.FORCE_FIRST_SLICE_VERSION, dar.installed_version())
                 )
                 log.warn(
-                    f"{prefix}Skipping discs without the last disc needs dar {needed} "
-                    f"(installed: {installed})"
+                    f"dar: version {installed} found, "
+                    f"{needed} or later is needed to skip missing discs"
                 )
             elif not gen.entries and dar.has_last_slice(self.slices / gen.basename):
                 log.info(f"{prefix}Disc 1 or the catalog is needed to read it")
             else:
-                log.info(f"{prefix}Disc 1 or the last disc is needed{again} to read it")
+                log.info(f"{prefix}Disc 1 or the last disc is needed to read it")
 
     def _add_catalog(self, raw: str):
         assert self.unpacker is not None and self.record is not None
@@ -558,11 +560,10 @@ class DarRestore:
         gen = self.unpacker.generation(number, basename)
         gen.catalog = base
         self.unpacker.open(gen)
-        log.ok(f"{Path(raw).name} found")
+        log.ok(f"Catalog: {Path(raw).name} found")
         if gen.queue and gen.source is None:
             log.info(
-                f"{Path(raw).name} was created with a dar older than 2.9.0: "
-                f"disc 1 or the last disc is still needed"
+                "Catalog: created with dar older than 2.9.0, disc 1 or the last disc is needed"
             )
 
     def _enter_catalog(self):
@@ -617,23 +618,17 @@ class DarRestore:
 
         if unpacker.final_generation < unpacker.earlier and unpacker.has_files():
             newest = unpacker.earlier
-            log.error(
-                f"Output dir holds Gen {newest} of chain '{self.record.chain}'. Without its "
-                f"catalog, older files would overwrite newer ones."
-            )
-            log.info(
-                f"Insert disc 1 of Gen {newest} as well, or pass its catalog "
-                f"({self.record.chain}-gen{newest}-catalog.0001.dar) via --catalog."
-            )
-            log.info(f"The unpacked files stay in {self.unpack} and are used next time")
+            log.error(f"Gen {newest}: newer files already restored, its catalog is needed")
+            log.info(f"Insert disc 1 of Gen {newest} or pass its catalog with --catalog")
+            log.info(f"Unpacked files: kept in {self.unpack} for the next start")
             return 1
 
         if unpacker.final_generation < max(1, unpacker.earlier):
-            log.info("Nothing to restore")
+            log.info("Output: nothing to restore")
             remaining = unpacker.listed
         else:
             self._warn_about_gaps()
-            log.info(f"Moving the files to {self.output}...")
+            log.info(f"Moving files to {self.output}")
             remaining = unpacker.move()
         corrupted = _write_corrupted(self.output, remaining.corrupted, self.unrepairable)
         missing = _write_missing(self.output, remaining)
@@ -654,18 +649,12 @@ class DarRestore:
         assert unpacker is not None
         known = {n for n, gen in unpacker.generations.items() if gen.entries or gen.queue}
         gaps = set(range(1, unpacker.final_generation)) - known - set(unpacker.record.discs)
-        if gaps:
-            log.warn(
-                f"Generation(s) {sorted(gaps)} of this chain were not collected. "
-                f"Files saved only in those generations are missing, and "
-                f"deletions/renames they recorded are not applied."
-            )
-        for number, gen in sorted(unpacker.generations.items()):
+        for number in sorted(gaps):
+            log.warn(f"Gen {number}: missing, its files and deletions are not applied")
+        for _, gen in sorted(unpacker.generations.items()):
             if discs := unpacker.missing_discs(gen):
-                log.warn(
-                    f"Gen {number}: disc(s) {disc_list(discs)} were not supplied. "
-                    f"Their files are listed in {MISSING_FILES_NAME}."
-                )
+                label = unpacker.label(gen, disc_ranges(discs))
+                log.warn(f"{label}: missing, files listed in {MISSING_FILES_NAME}")
 
     def _summarize(self, corrupted: Path | None, missing: Path | None, remaining: Listed):
         assert self.unpacker is not None and self.record is not None
