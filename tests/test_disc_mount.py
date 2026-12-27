@@ -170,7 +170,7 @@ class DiscMountTests(unittest.TestCase):
             patch.object(extract, "read_keypress", return_value=None),
             patch.object(extract.eject_tool, "drive_status", return_value=None),
         ):
-            result = extract._wait_for_next_disc(self.dio, self.preferred, 2)
+            result = extract._wait_for_next_disc(self.dio, self.preferred)
         self.assertEqual(result, self.preferred)
         self.assertEqual(self.output.getvalue().count("could not be unmounted"), 1)
         self.lsof.assert_called_once()

@@ -702,7 +702,8 @@ def cmd_create(args):
         # One final README per disc, using completed slice and recovery information.
         readme_path = tmp_dir / "README.txt"
         checksum_files = [f"{slice_name}.sha512"]
-        if i == 1:
+        has_catalog = i in (1, slice_count)
+        if has_catalog:
             checksum_files.extend(f"{cat.name}.sha512" for cat in dar_archive.catalog_files)
         write_readme(
             readme_path,
@@ -735,11 +736,11 @@ def cmd_create(args):
         sources = [slice_file]
         if slice_hash.exists():
             sources.append(slice_hash)
-        # Catalog goes onto Disc 1 only. The master catalog at the end of
-        # the last slice (dar default) plus this isolated copy on Disc 1
-        # gives two spatially separated copies per archive set. Replicating
-        # on every disc was redundant and grew unboundedly with file count.
-        if i == 1:
+        # The catalog goes onto disc 1 and the last disc: either one of them
+        # is then enough to read any other disc. The one embedded at the end
+        # of the archive can start on an earlier disc than the last. The slice
+        # size leaves room for the catalog on every disc.
+        if has_catalog:
             for cat in dar_archive.catalog_files:
                 sources.append(cat)
                 cat_hash = Path(str(cat) + ".sha512")

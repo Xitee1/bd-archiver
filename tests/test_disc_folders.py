@@ -25,7 +25,7 @@ from bd_archive.archive.disc_folder import (
 )
 from bd_archive.cli import build_parser
 from bd_archive.commands.burn import _burn_one_disc, cmd_burn
-from bd_archive.tools import growisofs, mkisofs
+from bd_archive.tools import dar, growisofs, mkisofs
 from bd_archive.tools.burn_timeout import DEFAULT_WRITE_TIMEOUT
 from bd_archive.tools.growisofs import DEFAULT_RING_BUFFER
 
@@ -446,6 +446,7 @@ class DiscFolderIntegrationTests(unittest.TestCase):
             [sys.executable, "-m", "bd_archive", *map(str, args)],
             capture_output=True,
             text=True,
+            input="y\n",
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return result
@@ -564,3 +565,88 @@ class DiscFolderIntegrationTests(unittest.TestCase):
         self.cli("extract", "-i", packed.root, "-o", restored)
         self.assertEqual((restored / "payload").read_bytes(), b"old content")
         self.assertEqual((restored / "new file").read_bytes(), b"new content")
+
+    def check_restored(self, restored, archive, discs):
+        """Files stored completely on the discs equal the source; returns them."""
+        listing = subprocess.run(
+            ["dar", "-l", archive, "-Q", "-Tslice"], capture_output=True, text=True, check=True
+        ).stdout
+        found = []
+        for name in sorted(p.name for p in self.source.glob("part*")):
+            line = next(x for x in listing.splitlines() if x.endswith(f" {name}"))
+            first, _, last = line.split("\t")[0].partition("-")
+            if set(range(int(first), int(last or first) + 1)) <= set(discs):
+                self.assertEqual(
+                    (restored / name).read_bytes(), (self.source / name).read_bytes(), name
+                )
+                found.append((name, int(first)))
+        return found
+
+    def test_catalog_is_on_the_first_and_the_last_disc(self):
+        (self.source / "payload").unlink()
+        for i in range(12):
+            (self.source / f"part{i:02d}").write_bytes(os.urandom(1_000_000))
+        output = self.root / "output"
+        folders = self.create("dar", output, "-r", "5", "--fill-recovery")
+        count = len(folders)
+        self.assertGreaterEqual(count, 3)
+        for number, folder in enumerate(folders, 1):
+            catalogs = list(folder.root.glob("*/*-catalog.*.dar"))
+            self.assertEqual(len(catalogs), number in (1, count), number)
+            self.assertLessEqual(folder.image_bytes, 10_000_000)
+            self.cli("verify", folder.root)
+        readme = next(folders[-1].root.glob("*/README.txt")).read_text()
+        self.assertIn("Test-gen1-catalog.0001.dar.sha512", readme)
+        # The last disc is enough for disc 2, without any catalog file given.
+        restored = self.root / "restored"
+        discs = [2, count]
+        inputs = [folders[n - 1].root for n in discs]
+        self.cli("extract", "-i", *inputs, "-o", restored, expected=1)
+        found = self.check_restored(restored, output / "Test-gen1-catalog", discs)
+        self.assertIn(2, [number for _, number in found])
+
+    def test_full_last_disc_has_room_for_the_catalog(self):
+        # The last slice is as large as the slices before it.
+        (self.source / "payload").unlink()
+        slice_size = 4 * 1024 * 1024
+        (self.source / "payload").write_bytes(os.urandom(2 * slice_size - 30_000))
+        folders = self.create("dar", self.root / "output", "-r", "5", "--fill-recovery")
+        self.assertEqual(len(folders), 2)
+        sizes = [next(f.root.glob("*/Test-gen1.*.dar")).stat().st_size for f in folders]
+        self.assertGreater(sizes[1], sizes[0] - 100_000)
+        for folder in folders:
+            self.assertEqual(len(list(folder.root.glob("*/*-catalog.*.dar"))), 1)
+            self.assertLessEqual(folder.image_bytes, 10_000_000)
+
+    @unittest.skipUnless(
+        shutil.which("dar") and dar.installed_version() >= dar.FORCE_FIRST_SLICE_VERSION,
+        "requires dar 2.8.0",
+    )
+    def test_packed_disc_one_is_enough_for_a_later_disc(self):
+        (self.source / "payload").write_bytes(b"old content")
+        first = self.root / "first"
+        old = self.create("dar", first, "-r", "0")[0]
+        for i in range(14):
+            (self.source / f"part{i:02d}").write_bytes(os.urandom(1_000_000))
+        second = self.root / "second"
+        folders = self.create(
+            "dar",
+            second,
+            "-r",
+            "0",
+            "--base",
+            first / "Test-gen1-catalog.0001.dar",
+            "--pack-with",
+            old.root,
+        )
+        self.assertGreaterEqual(len(folders), 4)
+        self.assertEqual(
+            [f.root.name for f in folders if (f.root / "Test-gen1").is_dir()], ["disc_0001"]
+        )
+        restored = self.root / "restored"
+        discs = [1, 3]
+        inputs = [folders[n - 1].root for n in discs]
+        self.cli("extract", "-i", *inputs, "-o", restored, expected=1)
+        self.assertEqual((restored / "payload").read_bytes(), b"old content")
+        found = self.check_restored(restored, second / "Test-gen2-catalog", discs)
+        self.assertIn(3, [number for _, number in found])
