@@ -11,8 +11,10 @@ def styled_input(prompt: str) -> str:
     return input(f"{y}{prompt}{r}")
 
 
-def prompt_disc(label: str, device: str):
+def prompt_disc(label: str, device: str, hints: tuple[str, ...] = ()):
     log.banner(f"{label}  —  Device: {device}")
+    for hint in hints:
+        log.info(hint)
     resp = styled_input("Press Enter when ready (q = cancel): ")
     if resp.strip().lower() == "q":
         log.warn("Cancelled by user")

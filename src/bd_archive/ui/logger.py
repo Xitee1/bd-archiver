@@ -19,12 +19,19 @@ class Logger:
         return cls.COLORS[name] if (stream or sys.stdout).isatty() else ""
 
     @classmethod
+    def _line(cls, text: str):
+        """Print a line in one write. On a terminal it first clears a progress
+        line, which another thread may be drawing."""
+        clear = "\r\033[K" if sys.stdout.isatty() else ""
+        sys.stdout.write(f"{clear}{text}\n")
+
+    @classmethod
     def info(cls, msg: str):
-        print(f"{cls._c('blue')}[INFO]{cls._c('reset')}  {msg}")
+        cls._line(f"{cls._c('blue')}[INFO]{cls._c('reset')}  {msg}")
 
     @classmethod
     def ok(cls, msg: str):
-        print(f"{cls._c('green')}[  OK]{cls._c('reset')}  {msg}")
+        cls._line(f"{cls._c('green')}[  OK]{cls._c('reset')}  {msg}")
 
     @classmethod
     def warn_line(cls, msg: str) -> str:
@@ -33,7 +40,7 @@ class Logger:
 
     @classmethod
     def warn(cls, msg: str):
-        print(cls.warn_line(msg))
+        cls._line(cls.warn_line(msg))
 
     @classmethod
     def error(cls, msg: str):

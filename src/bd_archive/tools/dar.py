@@ -3,6 +3,7 @@ import os
 import re
 import signal
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,25 +27,12 @@ _SKIPPED_RE = re.compile(r"^(.+) not restored \(user choice\)$")
 # everything below it, including files stored on the supplied slices.
 _FOLDER_SKIPPED = "No file in this directory will be restored."
 
-# An incremental deletes a file that is not in the output, because an
-# earlier generation could not restore it. dar counts that as a failure
-# and exits with 5, although nothing is left to do.
-_ALREADY_ABSENT_RE = re.compile(r"^Error while restoring .+ : Cannot remove non-existent file")
-_FAILED_COUNT_RE = re.compile(r"^(\d+) inode\(s\) failed to restore")
-_EXIT_DATA_ERROR = 5
-
 # Keeps dar from reading the attributes (EA and FSA) of folders that
 # already exist in the output. The overwriting policy covers entering a
 # folder; everything else is overwritten as with -wa alone. On leaving a
 # folder dar reads its FSA again to look for an HFS+ creation date, which
 # Linux cannot set anyway, so that family is left out.
 _KEEP_FOLDER_ATTRIBUTES = ["-/", "{D&~D}[Op] Oo", "--fsa-scope", "extX"]
-
-# Lines a folder pass prints without anything being wrong.
-_FOLDER_PASS_ROUTINE_RE = re.compile(
-    r"^(No terminal found .*|Auto detecting .*|.+ not restored \(user choice\)|"
-    rf"{re.escape(_FOLDER_SKIPPED)}|)$"
-)
 
 # A slice dar cannot do without: sequential read stops at the first hole
 # (first pattern), random access needs the final slice because the slice
@@ -56,6 +44,9 @@ _MISSING_LAST_RE = re.compile(r"The last file of the set is not present")
 # Stands in for the final slice, whose name dar does not print (it does
 # not know it either — that is the point).
 LAST_SLICE = "the last slice of the set"
+
+# First version with --alter=force-first-slice.
+FORCE_FIRST_SLICE_VERSION = (2, 8, 0)
 
 # dar's -P masks are glob patterns, not literal paths: an unescaped
 # "photos/[2024] trip/x.jpg" would exclude a *different* file matching
@@ -171,24 +162,109 @@ def list_catalog_paths(catalog_base: Path) -> set[str]:
     return paths
 
 
-# The first column group of a folder in dar's listing ends with its
-# permissions and owner.
-_LISTED_FOLDER_RE = re.compile(r"\]\s+d[-rwxsStT]{9}\s")
+# Listing lines: status of the data, EA and FSA, "*" on hard links, permissions.
+_LISTED_ENTRY_RE = re.compile(
+    r"\[(.{5})\]\[.\](\[.{5}\]| {7})\[(.{3})\]\[.{5}\]\[.\] [ *]([a-z-][-rwxsStT]{9})\s"
+)
+_LISTED_SLICES_RE = re.compile(r"([\d,-]+)\t \[.*?\] [ *]?[a-z-][-rwxsStT]{9} (.+)")
+_LISTED_REMOVED_RE = re.compile(r"\[--- REMOVED ENTRY ----\] \(.*?\) \[.\] (.+)")
+_FORMAT_VERSION_RE = re.compile(r"Archive version format\s*: (\d+)")
 
 
-def list_saved_files(catalog_base: Path) -> list[str]:
-    """Return the relative paths whose content this generation stores,
-    without folders and without entries that are unchanged or removed."""
-    r = run(["dar", "-l", str(catalog_base), "-as", "-Q"], capture=True, check=True)
-    files: list[str] = []
-    for line in r.stdout.splitlines():
+@dataclass(frozen=True)
+class CatalogEntry:
+    """One path in a generation's catalog.
+
+    An incremental's catalog describes every path of the source. `has_data`
+    tells whether this generation stores the content, `has_attributes`
+    whether it stores only changed attributes or permissions, and `slices`
+    where that is.
+    """
+
+    mode: str = ""  # as in `ls -l`
+    size: int = 0
+    mtime: str = ""  # as from time.ctime()
+    has_data: bool = False
+    has_attributes: bool = False
+    removed: bool = False
+    slices: frozenset[int] = frozenset()
+
+    @property
+    def is_folder(self) -> bool:
+        return self.mode.startswith("d")
+
+
+def _list(base: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    """Run `dar -l`; for the new session see extract()."""
+    return subprocess.run(
+        ["dar", "-l", str(base), "-Q", *options],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="surrogateescape",
+        start_new_session=True,
+    )
+
+
+def list_entries(base: Path, sequential: bool = False) -> tuple[dict[str, CatalogEntry], bool]:
+    """List an archive or isolated catalog; returns the entries and whether
+    these are all.
+
+    `sequential` reads the slices themselves, which needs no catalog and
+    lists everything up to the first missing slice, without slice numbers.
+    """
+    slices: dict[str, frozenset[int]] = {}
+    if not sequential:
+        for line in _list(base, "-Tslice").stdout.split("\n"):
+            if m := _LISTED_SLICES_RE.fullmatch(line):
+                numbers: set[int] = set()
+                for part in m[1].split(","):
+                    first, _, last = part.partition("-")
+                    numbers.update(range(int(first), int(last or first) + 1))
+                slices[m[2]] = frozenset(numbers)
+    r = _list(base, "-ay", *(["--sequential-read"] if sequential else []))  # -ay: exact sizes
+    entries: dict[str, CatalogEntry] = {}
+    for line in r.stdout.split("\n"):
+        if m := _LISTED_REMOVED_RE.fullmatch(line):
+            entries[m[1]] = CatalogEntry(removed=True)
+            continue
         fields = line.split("\t", 4)
-        if len(fields) == 5 and not _LISTED_FOLDER_RE.search(fields[0]):
-            files.append(fields[4])
-    return files
+        m = _LISTED_ENTRY_RE.match(fields[0])
+        if m is None or len(fields) != 5:
+            continue
+        has_data = m[1] in ("Saved", "InRef")
+        entries[fields[4]] = CatalogEntry(
+            mode=m[4],
+            size=int(fields[2]),
+            mtime=fields[3],
+            has_data=has_data,
+            has_attributes=not has_data and (m[1] == "Inode" or m[2] == "[Saved]" or "L" in m[3]),
+            slices=slices.get(fields[4], frozenset()),
+        )
+    return entries, r.returncode == 0
 
 
-def isolate_catalog(base_path: Path):
+def has_last_slice(base: Path) -> bool:
+    """True if the archive's last slice is among the supplied ones."""
+    return _MISSING_LAST_RE.search(_list(base, "-aheader").stdout) is None
+
+
+def catalog_has_layout(catalog_base: Path) -> bool:
+    """True if an isolated catalog also holds the slice layout, so that dar
+    needs neither the first nor the last slice. dar 2.9.0 writes such
+    catalogs (format 12)."""
+    m = _FORMAT_VERSION_RE.search(_list(catalog_base, "-aheader").stdout)
+    return m is not None and int(m[1]) >= 12
+
+
+def installed_version() -> tuple[int, ...]:
+    r = run(["dar", "-V"], capture=True, check=True)
+    m = re.search(r"dar version (\d+(?:\.\d+)*)", r.stdout)
+    return tuple(int(part) for part in m[1].split(".")) if m else (0,)
+
+
+def isolate_catalog(base_path: Path, quiet: bool = False):
     """Isolate the catalog into a separate dar archive with sha512 hashes."""
     run(
         [
@@ -205,6 +281,7 @@ def isolate_catalog(base_path: Path):
         ],
         label="dar",
         check=True,
+        capture=quiet,
     )
 
 
@@ -249,39 +326,86 @@ class ExtractResult:
     on a missing slice after already restoring part of the archive.
 
     What is missing because its slice is absent: `skipped` names files,
-    `skipped_folders` folders left out with everything below them, and
-    `bare_folders` folders restored without their attributes (EA and FSA).
+    `skipped_folders` folders left out with everything below them.
+    `lines` is dar's output.
     """
 
     returncode: int
     corrupted: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     skipped_folders: list[str] = field(default_factory=list)
-    bare_folders: list[str] = field(default_factory=list)
     missing_slice: str | None = None
+    lines: list[str] = field(default_factory=list)
 
 
-def _run_extract(cmd: list[str], quiet: bool = False) -> tuple[ExtractResult, list[str]]:
-    """Run one `dar -x`; returns the parsed result and dar's output lines."""
+class Running:
+    """A restore that runs in another thread, as seen from outside.
+    `on_entry` gets the path of every entry before dar restores it."""
+
+    def __init__(self, on_entry: Callable[[str], None]):
+        self.on_entry = on_entry
+        self._process: subprocess.Popen | None = None
+        self._files = False
+        self._killed = False
+
+    def started(self, process: subprocess.Popen, files: bool):
+        self._process, self._files = process, files
+        if self._killed:
+            _kill_group(process)
+
+    def has_left(self, slice_path: Path) -> bool:
+        """True once dar restores files from another slice of the archive it
+        opened with this one. dar has one slice open at a time and keeps the
+        archive's layout and catalog in memory, so it does not come back
+        unless a file needs it."""
+        if not self._files or self._process is None:
+            return False
+        archive = slice_path.name.rsplit(".", 2)[0] + "."
+        with contextlib.suppress(OSError):
+            for fd in Path(f"/proc/{self._process.pid}/fd").iterdir():
+                with contextlib.suppress(OSError):
+                    name = Path(os.readlink(fd)).name
+                    if name.startswith(archive) and name != slice_path.name:
+                        return True
+        return False
+
+    def kill(self):
+        self._killed = True
+        if self._process is not None and self._process.poll() is None:
+            _kill_group(self._process)
+
+
+# Announces an entry with -vt before dar restores it.
+_RESTORING_RE = re.compile(r"Restoring file's (data|EA|FSA): (.+)")
+
+
+def _run_extract(
+    cmd: list[str], running: Running | None = None, files: bool = True
+) -> ExtractResult:
+    """Run one `dar -x` and parse its output. `files` is False for the
+    passes that only create folders."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        errors="surrogateescape",
         start_new_session=True,
     )
     assert proc.stdout is not None
+    if running is not None:
+        running.started(proc, files)
 
     result = ExtractResult(returncode=0)
-    lines: list[str] = []
-    already_absent = failed = 0
     try:
         with proc.stdout:
             for line in proc.stdout:
-                lines.append(line.strip())
-                if not quiet:
-                    print(f"  [dar] {line}", end="")
+                if m := _RESTORING_RE.fullmatch(line.rstrip("\n")):
+                    if running is not None and files:
+                        running.on_entry(m[2])
+                    continue
+                result.lines.append(line.strip())
                 if m := _BAD_CRC_RE.search(line):
                     result.corrupted.append(m.group(1).strip())
                 elif m := _SKIPPED_RE.match(line.strip()):
@@ -292,26 +416,19 @@ def _run_extract(cmd: list[str], quiet: bool = False) -> tuple[ExtractResult, li
                     result.missing_slice = m.group(1).strip()
                 elif _MISSING_LAST_RE.search(line):
                     result.missing_slice = LAST_SLICE
-                elif _ALREADY_ABSENT_RE.match(line):
-                    already_absent += 1
-                elif m := _FAILED_COUNT_RE.match(line.strip()):
-                    failed = int(m.group(1))
-        proc.wait()
-    except KeyboardInterrupt:
+        result.returncode = proc.wait()
+    except BaseException:
         # Own session → the tty's SIGINT never reached dar; kill it here.
         # Signal the whole process group (dar is its leader, see
         # start_new_session) so nothing it spawned outlives the cancel.
         _kill_group(proc)
         raise
-    only_absent = already_absent > 0 and failed == already_absent
-    if proc.returncode != _EXIT_DATA_ERROR or not only_absent:
-        result.returncode = proc.returncode
-    return result, lines
+    return result
 
 
-def _create_folders(cmd: list[str]) -> list[str]:
+def _create_folders(cmd: list[str], running: Running | None) -> None:
     """Create the archive's folders in the output before random access
-    restores the files; returns those whose attributes were unreachable.
+    restores the files.
 
     dar reads a folder's EA and FSA right after creating it. They are
     stored in the slice holding the folder's entry. If that slice is
@@ -324,29 +441,24 @@ def _create_folders(cmd: list[str]) -> list[str]:
     read-only folder could not be filled otherwise.
     """
     cmd = [*cmd, "--comparison-field=mtime", "-q", "-X", "*", "-X", ".*"]
-    bare: list[str] = []
-    shown: set[str] = set()
+    bare: set[str] = set()
     while True:
-        result, lines = _run_extract(cmd + (_KEEP_FOLDER_ATTRIBUTES if bare else []), quiet=True)
-        if result.missing_slice is not None:
-            # The archive cannot be opened; the file pass reports it.
-            return bare
-        for line in lines:
-            if line not in shown and not _FOLDER_PASS_ROUTINE_RE.match(line):
-                shown.add(line)
-                print(f"  [dar] {line}")
-        new = [folder for folder in result.skipped_folders if folder not in bare]
-        if not new:
-            return bare
-        bare += new
+        policy = _KEEP_FOLDER_ATTRIBUTES if bare else []
+        result = _run_extract([*cmd, *policy], running, files=False)
+        # If the archive cannot be opened, the file pass reports it.
+        if result.missing_slice is not None or bare.issuperset(result.skipped_folders):
+            return
+        bare.update(result.skipped_folders)
 
 
 def extract(
     base_path: Path,
     output_dir: Path,
     catalog_base: Path | None = None,
-    overwrite: bool = False,
     sequential: bool = True,
+    force_first_slice: bool = False,
+    skip: Path | None = None,
+    running: Running | None = None,
 ) -> ExtractResult:
     """Extract a dar archive, skipping whatever slices are absent.
 
@@ -371,24 +483,23 @@ def extract(
       (exit 4, `missing_slice` set) with whatever came before restored.
     * False — random-access mode, which needs a catalog (`catalog_base`
       or the one at the end of the last slice) plus the archive's final
-      slice, whose trailer holds the slice layout. In exchange it
-      restores from any subset of the remaining slices, reporting each
+      slice, which holds the slice layout, or the first one with
+      `force_first_slice` and a `catalog_base` (dar 2.8.0). In exchange
+      it restores from any subset of the remaining slices, reporting each
       unreachable file in `skipped` (dar leaves those behind as 0-byte
-      placeholders). Folders are created first (see _create_folders);
-      those whose attributes are on an absent slice are in
-      `bare_folders`. Without the final slice dar refuses to open the
-      archive at all and `missing_slice` comes back as LAST_SLICE.
+      placeholders). Folders are created first (see _create_folders).
+      Without the slice it needs, dar refuses to open the archive at all
+      and `missing_slice` comes back as LAST_SLICE.
 
-    Set overwrite=True to make dar replace existing files without
-    prompting (`-wa`). Required when extracting an incremental on
-    top of a previously-extracted generation, where later gens
-    update files that earlier gens already restored.
+    `skip` is a file with one relative path per line that dar leaves out.
+    dar deletes an existing file before it looks for the slice with the
+    new content, so `output_dir` must not hold restored files.
     """
-    cmd = ["dar", "-x", str(base_path), "-R", str(output_dir)]
+    cmd = ["dar", "-x", str(base_path), "-R", str(output_dir), "-wa", "-vt"]
     if sequential:
         cmd.append("--sequential-read")
-    if overwrite:
-        cmd.append("-wa")
+    if skip is not None:
+        cmd += ["-]", str(skip)]
     if catalog_base is not None:
         # -A uses the isolated catalog as rescue source — handles
         # corruption of the in-archive catalog (PAR2 covers slice
@@ -397,9 +508,8 @@ def extract(
         # random-access mode work on a partial slice set.
         cmd += ["-A", str(catalog_base)]
     if sequential:
-        return _run_extract([*cmd, "-O"])[0]
-
-    bare_folders = _create_folders(cmd)
-    result, _ = _run_extract([*cmd, "-O", *_KEEP_FOLDER_ATTRIBUTES])
-    result.bare_folders = bare_folders
-    return result
+        return _run_extract([*cmd, "-O"], running)
+    if force_first_slice:
+        cmd.append("-affs")
+    _create_folders(cmd, running)
+    return _run_extract([*cmd, "-O", *_KEEP_FOLDER_ATTRIBUTES], running)

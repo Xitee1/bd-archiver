@@ -424,7 +424,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         type=_argtype(_output_dir),
         required=True,
-        help="Restore directory. DAR: empty or a previous restore of this chain. "
+        help="Restore directory. DAR: empty or a previous restore of this archive. "
         "Raw: may hold other files, which are never overwritten",
     )
     ex_source = ex.add_mutually_exclusive_group()
@@ -457,12 +457,12 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         default=None,
         metavar="FILE",
-        help="Isolated catalog file(s) of the chain, e.g. the "
+        help="Isolated catalog file(s) of the archive, e.g. the "
         "<name>-gen<N>-catalog.0001.dar that create persists in its "
-        "output directory. Used when restoring from a partial disc set "
-        "without disc 1 (which carries the catalog); without it, the "
-        "catalog at the end of the archive is used, which needs every "
-        "disc holding part of it. One file per generation.",
+        "output directory. One file per generation. Needed if no supplied disc "
+        "has a usable catalog: disc 1 carries one, and so does the last disc of "
+        "newer archives. A catalog created with dar 2.9.0 or later also replaces "
+        "disc 1 and the last disc.",
     )
 
     return p
