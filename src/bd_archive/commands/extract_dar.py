@@ -30,7 +30,7 @@ from bd_archive.archive.unpack import (
     disc_ranges,
 )
 from bd_archive.constants import CORRUPTED_FILES_NAME, MISSING_FILES_NAME
-from bd_archive.shell.format import human_bytes
+from bd_archive.shell.format import count_text, human_bytes
 from bd_archive.tools import dar, par2
 from bd_archive.tools.par2 import VerifyResult, is_par2_index
 from bd_archive.ui.logger import log
@@ -652,9 +652,13 @@ class DarRestore:
         for number in sorted(gaps):
             log.warn(f"Gen {number}: missing, its files and deletions are not applied")
         for _, gen in sorted(unpacker.generations.items()):
-            if discs := unpacker.missing_discs(gen):
+            files = unpacker.missing_files(gen)
+            if discs := files.keys() - gen.inserted:
                 label = unpacker.label(gen, disc_ranges(discs))
                 log.warn(f"{label}: missing, files listed in {MISSING_FILES_NAME}")
+            for number in sorted(files.keys() & gen.inserted):
+                label = unpacker.label(gen, str(number))
+                log.warn(f"{label}: needed again, {count_text(files[number], 'file')} incomplete")
 
     def _summarize(self, corrupted: Path | None, missing: Path | None, remaining: Listed):
         assert self.unpacker is not None and self.record is not None

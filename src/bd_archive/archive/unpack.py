@@ -16,6 +16,7 @@ import struct
 import tempfile
 import threading
 import time
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,11 +50,13 @@ def disc_ranges(numbers: Iterable[int]) -> str:
 
 @dataclass
 class Record:
-    """Which discs of a chain are completely restored, per generation. Kept
-    in the output, and in the unpack folder for files not moved yet."""
+    """Which discs of a chain are completely restored, per generation, and which
+    were inserted but are not. Kept in the output, and in the unpack folder for
+    files not moved yet."""
 
     chain: str
     discs: dict[int, set[int]] = field(default_factory=dict)
+    incomplete: dict[int, set[int]] = field(default_factory=dict)
     written: float = 0.0
 
     @classmethod
@@ -64,14 +67,20 @@ class Record:
         chain, *lines = path.read_text().split("\n")
         record = cls(chain.strip(), written=path.stat().st_mtime)
         for line in lines:
-            if m := re.fullmatch(r"gen (\d+): discs([ \d]*)", line):
-                record.discs[int(m[1])] = {int(n) for n in m[2].split()}
+            if m := re.fullmatch(r"gen (\d+): (discs|incomplete)([ \d]*)", line):
+                getattr(record, m[2])[int(m[1])] = {int(n) for n in m[3].split()}
         return record if record.chain else None
+
+    def update(self, gen: "Generation", restored: set[int]):
+        self.discs[gen.number] = restored
+        self.incomplete[gen.number] = gen.inserted - restored
 
     def write(self, folder: Path):
         lines = [self.chain]
         for gen, discs in sorted(self.discs.items()):
             lines.append(" ".join([f"gen {gen}: discs", *map(str, sorted(discs))]))
+            if incomplete := self.incomplete.get(gen):
+                lines.append(" ".join([f"gen {gen}: incomplete", *map(str, sorted(incomplete))]))
         (folder / EXTRACT_MARKER_NAME).write_text("\n".join(lines) + "\n")
 
 
@@ -91,6 +100,7 @@ class Generation:
     number: int
     basename: str
     restored: set[int] = field(default_factory=set)  # discs nothing is missing of
+    inserted: set[int] = field(default_factory=set)  # discs of this and of earlier runs
     read: set[int] = field(default_factory=set)  # discs dar had in this run
     queue: set[int] = field(default_factory=set)  # copied discs waiting for dar
     unpacking: set[int] = field(default_factory=set)  # discs of the current run
@@ -204,9 +214,10 @@ class Unpacker:
 
     def generation(self, number: int, basename: str) -> Generation:
         if number not in self.generations:
-            gen = Generation(number, basename, set(self.record.discs.get(number, ())))
-            if record := Record.read(self.unpack):
+            gen = Generation(number, basename)
+            for record in filter(None, (self.record, Record.read(self.unpack))):
                 gen.restored |= record.discs.get(number, set())
+                gen.inserted |= gen.restored | record.incomplete.get(number, set())
             gen.runs = sorted(p for p in self.unpack.glob(f"{basename}/*") if p.is_dir())
             self.generations[number] = gen
         return self.generations[number]
@@ -324,10 +335,15 @@ class Unpacker:
             and self._is_missing(gen, path, entry)
         ]
 
-    def missing_discs(self, gen: Generation) -> set[int]:
+    def missing_files(self, gen: Generation) -> Counter[int]:
+        """The number of missing files for each disc that is needed for them."""
         with self.lock:
-            wanted = (gen.entries[path].slices for path in self.wanted(gen))
-            return set().union(*wanted) - gen.queue - gen.unpacking
+            waiting = gen.queue | gen.unpacking
+            wanted = (gen.entries[path].slices - waiting for path in self.wanted(gen))
+            return Counter(number for discs in wanted for number in discs)
+
+    def missing_discs(self, gen: Generation) -> set[int]:
+        return set(self.missing_files(gen))
 
     def has_everything_of(self, gen: Generation, discs: set[int]) -> bool:
         with self.lock:
@@ -338,6 +354,7 @@ class Unpacker:
     def add(self, gen: Generation, discs: set[int]):
         with self.lock:
             gen.queue |= discs
+            gen.inserted |= discs
             self.open(gen)
 
     def is_busy(self) -> bool:
@@ -495,9 +512,10 @@ class Unpacker:
             number = slice_number(path.name)
             if number in staged - needed - {header}:
                 path.unlink()
-        Record(self.record.chain, {g.number: g.restored for g in self.generations.values()}).write(
-            self.unpack
-        )
+        record = Record(self.record.chain)
+        for known in self.generations.values():
+            record.update(known, known.restored)
+        record.write(self.unpack)
 
     # ── Moving ──────────────────────────────────────────────────────────
 
@@ -681,7 +699,7 @@ class Unpacker:
                 bare.append(path)
         for gen in gens:
             if gen.runs or gen.number in self.record.discs:
-                self.record.discs[gen.number] = gen.restored - self.missing_discs(gen)
+                self.record.update(gen, gen.restored - self.missing_discs(gen))
         self.record.write(self.output)
         return Listed(missing, bare, corrupted)
 

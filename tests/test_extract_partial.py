@@ -374,10 +374,19 @@ class DiscOrderTests(_ArchiveCase):
                     "[  OK]  Disc 6: header and catalog read",
                     f"[INFO]  Disc {'3, 4' if order == (4, 3, 6) else 4}: unpacking",
                     "[  OK]  Disc 4: copied",
-                    f"[INFO]  Moving files to {self.out}",
-                    "[WARN]  Disc 1-5: missing, files listed in missing-files.txt",
                 ):
                     self.assertIn(line, lines)
+                # Disc 5 was inserted in the first run only.
+                again = [(4, "2 files"), (5, "1 file")]
+                if 3 in order:
+                    again = [(3, "1 file"), (4, "1 file"), (5, "1 file")]
+                end = [
+                    f"[WARN]  Disc 1-{again[0][0] - 1}: missing, files listed in missing-files.txt",
+                    *(f"[WARN]  Disc {n}: needed again, {files} incomplete" for n, files in again),
+                    f"[INFO]  Moving files to {self.out}",
+                ]
+                self.assertEqual(lines[lines.index(end[0]) :][: len(end)], end)
+                self.assertEqual(output.count("needed again"), len(again))
                 self.assertRegex(output, r"\[  OK\]  Disc [34, ]+: unpacked \(\d+ files, .+iB\)")
                 first = "[INFO]  Disc 6: already restored, insert missing discs first"
                 self.assertEqual(first in lines, order[0] == 6)
@@ -823,6 +832,13 @@ class GenerationTests(_ArchiveCase):
         self.restore(*self.second, "e")
         self.assert_equals_source()
         self.assertFalse((self.out / MISSING_FILES_NAME).exists())
+        self.out = self.root / "out-together"
+        self.assertIn(
+            "[WARN]  Gen 2, disc 1-2: missing, files listed in missing-files.txt\n"
+            "[WARN]  Gen 2, disc 3: needed again, 1 file incomplete\n"
+            f"[INFO]  Moving files to {self.out}\n",
+            self.restore(*self.first, self.second[-1], "e", code=1),
+        )
 
 
 if __name__ == "__main__":
