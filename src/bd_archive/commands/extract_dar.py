@@ -163,11 +163,11 @@ def _prompt_chain(names: list[str]) -> str:
     """Numbered picker for which archive chain to extract, used when the
     first disc of a run is a packed (shared) disc carrying more than one
     chain. EOFError from input() bubbles up as the usual cancel path."""
-    log.info(f"Disc contains {len(names)} archive chains:")
+    log.info(f"Disc contains {len(names)} archives:")
     for i, n in enumerate(names, 1):
         log.info(f"  [{i}] {n}")
     while True:
-        resp = input(f"Extract which chain [1-{len(names)}]? ").strip()
+        resp = input(f"Extract which archive [1-{len(names)}]? ").strip()
         try:
             idx = int(resp)
         except ValueError:
@@ -257,7 +257,7 @@ def resolve_catalog(raw: str, chain: str) -> tuple[int, str, Path]:
     name, gen, _ = parsed
     if name != chain:
         raise ValueError(
-            f"Catalog: {path.name} belongs to chain '{name}', chain '{chain}' expected"
+            f"Catalog: {path.name} belongs to archive '{name}', archive '{chain}' expected"
         )
     basename = dar_basename(path.name)
     return gen, basename.removesuffix("-catalog"), path.parent / basename
@@ -366,20 +366,20 @@ class DarRestore:
         if self.record is not None:
             if self.record.chain not in names and self.discs == 0:
                 log.error(
-                    f"Output dir holds a previous extract of chain "
+                    f"Output dir holds a previous extract of archive "
                     f"'{self.record.chain}', but this disc carries '{', '.join(names)}'."
                 )
-                log.info("Choose an empty -o directory for this chain.")
+                log.info("Choose an empty -o directory for this archive.")
                 sys.exit(1)
             if self.discs == 0:
-                log.info(f"Resuming previous extract of chain '{self.record.chain}'")
+                log.info(f"Resuming previous extract of archive '{self.record.chain}'")
         else:
             chain = names[0] if len(names) == 1 else _prompt_chain(names)
             record = Record(chain)
             record.write(self.output)
             self._start(record)
         if self.discs == 0:
-            log.info(f"Chain: {self.record.chain}")
+            log.info(f"Archive: {self.record.chain}")
 
     # ── One disc ────────────────────────────────────────────────────────
 
@@ -400,7 +400,7 @@ class DarRestore:
             if not matching:
                 log.error(
                     f"Disc belongs to {foreign}, but this run is for "
-                    f"chain '{chain}'. Eject and insert a matching disc."
+                    f"archive '{chain}'. Eject and insert a matching disc."
                 )
                 return
             if foreign:
@@ -678,7 +678,7 @@ class DarRestore:
             if path.is_file() and self.work not in path.parents
         )
         log.step("Restore complete")
-        print(f"\n  Chain:        {self.record.chain}")
+        print(f"\n  Archive:      {self.record.chain}")
         print(f"  Generations:  {sorted(self.record.discs)}")
         print(f"  {self.source.item_label + 's:':<14}{self.discs}")
         print(f"  Output:       {self.output}")

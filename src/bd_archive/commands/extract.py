@@ -298,7 +298,7 @@ def _check_output_dir(output_dir: Path, work_dir: Path):
         log.info("Output: not empty, choose an empty folder with -o")
         log.info(
             f"(To resume a pre-existing extract made with an older version, create "
-            f"'{EXTRACT_MARKER_NAME}' in it containing the chain name.)"
+            f"'{EXTRACT_MARKER_NAME}' in it containing the archive name.)"
         )
         sys.exit(1)
 

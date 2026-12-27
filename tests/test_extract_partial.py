@@ -493,7 +493,7 @@ class DiscOrderTests(_ArchiveCase):
             "'c' to enter the catalog)"
         )
         lines = [x for x in output.splitlines() if "stdin not a TTY" not in x]
-        first = lines.index("[INFO]  Chain: A")
+        first = lines.index("[INFO]  Archive: A")
         self.assertEqual(lines[first + 1], "[INFO]  Disc 5: Gen 1 (A-gen1)")
         needed = lines.index("[INFO]  Disc 1 or the last disc is needed to read it")
         self.assertEqual(
@@ -684,7 +684,8 @@ class DiscOrderTests(_ArchiveCase):
             [
                 "[ ERR]  Catalog: A-gen2-catalog.0001.dar not found, wrong path?",
                 "[ ERR]  Catalog: A-gen1.0001.dar is not a catalog",
-                "[ ERR]  Catalog: B-gen1-catalog.0001.dar belongs to chain 'B', chain 'A' expected",
+                "[ ERR]  Catalog: B-gen1-catalog.0001.dar belongs to archive 'B', archive 'A' "
+                "expected",
                 "[ ERR]  Catalog: A-gen1-catalog.0001.dar not readable",
                 "[  OK]  Catalog: A-gen1-catalog.0001.dar found",
                 "[INFO]  Catalog: created with dar older than 2.9.0, disc 1 or the last disc is "

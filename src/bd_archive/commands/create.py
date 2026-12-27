@@ -107,7 +107,7 @@ def _resolve_base(base_arg: str, archive_name: str) -> tuple[Path, int]:
     if base_name != archive_name:
         log.error(
             f"--base belongs to archive '{base_name}' but -n is '{archive_name}'. "
-            f"Chain identity is the archive name; keep it consistent across generations."
+            f"Keep the archive name consistent across generations."
         )
         sys.exit(1)
     # Strip the ".NNNN.dar" slice suffix to get the catalog basename
