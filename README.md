@@ -42,8 +42,11 @@ it in the selected drive. Press Enter to format and continue, or answer `n` to
 cancel. This prompt also appears with `create -y` and `burn --skip-fit-check`.
 
 SHA-512 checksums help detect damaged data, while optional PAR2 recovery can
-reconstruct missing or corrupted bytes within its recovery limits. Verification
-reads past unreadable places and reports whether damaged files can be repaired.
+reconstruct missing or corrupted bytes within its recovery limits. With PAR2,
+verification reads past unreadable places and reports whether damaged files
+can be repaired. Without PAR2, the SHA-512 check skips the rest of an unreadable
+file and checks the next file. It reports every unreadable file and checksum
+mismatch in manifest order.
 The final verdict says whether the disc passed. By default, `verify` and `burn`
 pass a disc in a drive if repairable damage uses at most 10% of each PAR2 set's
 recovery blocks, including lost blocks. Above that limit, verification fails.

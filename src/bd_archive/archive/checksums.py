@@ -8,6 +8,14 @@ from bd_archive.ui.progress import Progress
 HASH_CHUNK_SIZE = 65536
 
 
+class ChecksumErrors(ValueError):
+    """Unreadable files and checksum mismatches in manifest order."""
+
+    def __init__(self, errors: list[str]):
+        super().__init__("\n".join(errors))
+        self.errors = errors
+
+
 def _unescape_checksum_name(match: re.Match) -> str:
     escapes = {"\\": "\\", "n": "\n", "r": "\r"}
     if match[1] not in escapes:
@@ -69,15 +77,22 @@ def verify_manifest(
     if expected_files is not None and records.keys() != expected_files:
         raise ValueError(f"SHA-512 manifest does not cover the expected files: {manifest}")
     total = sum(path.stat().st_size for path in records)
+    errors = []
     with Progress("SHA-512", total) as progress:
         for target, digest in records.items():
             try:
                 actual = _hash_file_sha512(target, progress.advance)
             except OSError as exc:
                 name = target.relative_to(disc_root or base_dir)
-                raise ValueError(f"{name} - unreadable ({exc.strerror or exc})") from exc
+                errors.append(f"{name} - unreadable ({exc.strerror or exc})")
+                if isinstance(exc, FileNotFoundError):
+                    break
+                continue
             if actual != digest:
-                raise ValueError(f"SHA-512 mismatch: {target}")
+                errors.append(f"SHA-512 mismatch: {target}")
+        if errors:
+            # Clear the live progress line before reporting the failed check.
+            raise ChecksumErrors(errors)
 
 
 def _hash_file_sha512(path: Path, progress: Callable[[int], None] | None = None) -> str:

@@ -264,10 +264,18 @@ class ChecksumVerificationTests(unittest.TestCase):
                     self.assertTrue(output.endswith("[ ERR]  Verification FAILED\n"))
 
     def test_sha512_output_without_recovery_data(self):
-        target = self.disc / "Films/Holiday/beach.mkv"
-        target.parent.mkdir(parents=True)
-        target.write_bytes(b"video")
-        self.raw_v3()
+        folder = self.disc / "Films/Holiday"
+        folder.mkdir(parents=True)
+        names = ("arrival", "beach", "lake", "town", "pier", "sunset", "home")
+        files = [folder / f"{name}.mkv" for name in names]
+        metadata = self.disc / RAW_METADATA_DIR
+        metadata.mkdir()
+        (metadata / RAW_V3_MARKER).touch()
+        digest = hashlib.sha512(b"video").hexdigest()
+        with (metadata / "checksums.sha512").open("w") as manifest:
+            for path in files:
+                path.write_bytes(b"video")
+                manifest.write(f"{digest}  {path.relative_to(self.disc)}\n")
         header = (
             "\n── Verifying: sample ──\n"
             "[INFO]  SHA-512 check: .bd-archive/checksums.sha512 (no PAR2 recovery)\n"
@@ -279,19 +287,31 @@ class ChecksumVerificationTests(unittest.TestCase):
             "[  OK]  Verification passed\n",
         )
         self.assertEqual(self.verify(VerifyResult.OK, post_burn=True), "[INFO]  No recovery data\n")
+        mismatch = folder / "town.mkv"
+        mismatch.write_bytes(b"changed")
+
+        def open_file(path, mode):
+            if path.name in ("beach.mkv", "sunset.mkv"):
+                stream = Mock()
+                stream.read.side_effect = [b"vi", OSError(errno.EIO, "Input/output error")]
+                return contextlib.nullcontext(stream)
+            return open(path, mode)
+
         failure = (
             "[ ERR]  SHA-512 verification failed: Films/Holiday/beach.mkv"
+            " - unreadable (Input/output error)\n"
+            f"[ ERR]  SHA-512 verification failed: SHA-512 mismatch: {mismatch}\n"
+            "[ ERR]  SHA-512 verification failed: Films/Holiday/sunset.mkv"
             " - unreadable (Input/output error)\n"
             "[INFO]  No recovery data\n"
             "[INFO]  Repair possible: no\n"
             "[ ERR]  Verification FAILED\n"
         )
-        with patch("bd_archive.archive.checksums.open") as open_file:
-            stream = open_file.return_value.__enter__.return_value
-            stream.read.side_effect = OSError(errno.EIO, "Input/output error")
-            self.assertEqual(self.verify(VerifyResult.BROKEN), header + failure)
-            open_file.assert_called_once_with(target, "rb")
-            self.assertEqual(self.verify(VerifyResult.BROKEN, post_burn=True), failure)
+        for post_burn in (False, True):
+            with patch("bd_archive.archive.checksums.open", side_effect=open_file) as opened:
+                output = self.verify(VerifyResult.BROKEN, post_burn=post_burn)
+            self.assertEqual(output, failure if post_burn else header + failure)
+            self.assertEqual([call.args[0] for call in opened.call_args_list], files)
 
     def test_sha512_open_error_names_the_dar_slice_relative_to_the_disc(self):
         target, _ = self.slice(directory=self.disc / "Test-gen1")
