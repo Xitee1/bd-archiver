@@ -287,8 +287,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             "[  OK]  Verification passed\n",
         )
         self.assertEqual(self.verify(VerifyResult.OK, post_burn=True), "[INFO]  No recovery data\n")
-        mismatch = folder / "town.mkv"
-        mismatch.write_bytes(b"changed")
+        (folder / "town.mkv").write_bytes(b"changed")
 
         def open_file(path, mode):
             if path.name in ("beach.mkv", "sunset.mkv"):
@@ -300,7 +299,7 @@ class ChecksumVerificationTests(unittest.TestCase):
         failure = (
             "[ ERR]  SHA-512 verification failed: Films/Holiday/beach.mkv"
             " - unreadable (Input/output error)\n"
-            f"[ ERR]  SHA-512 verification failed: SHA-512 mismatch: {mismatch}\n"
+            "[ ERR]  SHA-512 verification failed: SHA-512 mismatch: Films/Holiday/town.mkv\n"
             "[ ERR]  SHA-512 verification failed: Films/Holiday/sunset.mkv"
             " - unreadable (Input/output error)\n"
             "[INFO]  No recovery data\n"
@@ -313,7 +312,7 @@ class ChecksumVerificationTests(unittest.TestCase):
             self.assertEqual(output, failure if post_burn else header + failure)
             self.assertEqual([call.args[0] for call in opened.call_args_list], files)
 
-    def test_sha512_open_error_names_the_dar_slice_relative_to_the_disc(self):
+    def test_sha512_errors_name_the_dar_slice_relative_to_the_disc(self):
         target, _ = self.slice(directory=self.disc / "Test-gen1")
         header = (
             "\n── Verifying: sample ──\n"
@@ -330,6 +329,14 @@ class ChecksumVerificationTests(unittest.TestCase):
         with patch("bd_archive.archive.checksums.open", side_effect=error):
             self.assertEqual(self.verify(VerifyResult.BROKEN), header + failure)
             self.assertEqual(self.verify(VerifyResult.BROKEN, post_burn=True), failure)
+
+        target.write_bytes(b"damaged")
+        for post_burn in (False, True):
+            self.assertIn(
+                "[ ERR]  SHA-512 verification failed: SHA-512 mismatch: "
+                "Test-gen1/Test-gen1.0001.dar\n",
+                self.verify(VerifyResult.BROKEN, post_burn=post_burn),
+            )
 
     def test_post_burn_uses_sha512_without_hardware(self):
         self.slice()

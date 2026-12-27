@@ -67,7 +67,7 @@ def verify_manifest(
 ) -> None:
     """Verify GNU SHA-512 records, raising on missing, malformed or damaged data.
 
-    disc_root keeps the archive folder in read errors for DAR sidecars.
+    disc_root keeps the DAR archive folder in read errors and checksum mismatches.
     expected_files requires complete coverage when the payload is known.
     """
     records = read_manifest(manifest, base_dir)
@@ -80,16 +80,16 @@ def verify_manifest(
     errors = []
     with Progress("SHA-512", total) as progress:
         for target, digest in records.items():
+            name = target.relative_to(disc_root or base_dir)
             try:
                 actual = _hash_file_sha512(target, progress.advance)
             except OSError as exc:
-                name = target.relative_to(disc_root or base_dir)
                 errors.append(f"{name} - unreadable ({exc.strerror or exc})")
                 if isinstance(exc, FileNotFoundError):
                     break
                 continue
             if actual != digest:
-                errors.append(f"SHA-512 mismatch: {target}")
+                errors.append(f"SHA-512 mismatch: {name}")
         if errors:
             # Clear the live progress line before reporting the failed check.
             raise ChecksumErrors(errors)
