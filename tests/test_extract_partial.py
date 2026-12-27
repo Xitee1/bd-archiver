@@ -449,8 +449,8 @@ class DiscOrderTests(_ArchiveCase):
             6, 4, self.wait_for_runs(2), lambda: seen.append(waiting.exists()), 3, "e", code=1
         )
         self.assertEqual(seen, [True])
-        self.assertIn("[INFO]  Disc 4: 2 files incomplete, disc 3, 5 missing\n", output)
-        self.assertIn("[INFO]  Disc 6: 1 file incomplete, disc 5 missing\n", output)
+        self.assertIn("[INFO]  Disc 4: 2 files incomplete, disc 3, 5 needed\n", output)
+        self.assertIn("[INFO]  Disc 6: 1 file incomplete, disc 5 needed\n", output)
         self.assertEqual((self.out / split).read_bytes(), (self.src / split).read_bytes())
         self.assert_restored((3, 4, 6))
 

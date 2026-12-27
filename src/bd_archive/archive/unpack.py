@@ -506,7 +506,7 @@ class Unpacker:
             if others:
                 log.info(
                     f"{self.label(gen, str(number))}: {count_text(count, 'file')} incomplete, "
-                    f"disc {disc_ranges(others)} missing"
+                    f"disc {disc_ranges(others)} needed"
                 )
         for path in self.slices.glob(f"{gen.basename}.[0-9]*.dar"):
             number = slice_number(path.name)
